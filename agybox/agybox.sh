@@ -18,7 +18,8 @@
 #   agybox.sh teardown <name|slotN|all>
 set -euo pipefail
 
-HERE=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd -P)
+SELF=$(readlink -f -- "$0")
+HERE=$(dirname -- "$SELF")
 STORE=/var/lib/agybox
 RUN=/run/agybox
 NETBASE=198.18.252          # slot i: gateway .(4i+1), guest .(4i+2), /30
@@ -28,7 +29,26 @@ MAX_SLOTS=8
 AGYSTORE="${AGYBOX_AGYSTORE:-$HOME/.local/share/agy-switch}"
 
 if [[ $EUID != 0 ]]; then
-    exec sudo -E AGYBOX_AGYSTORE="$AGYSTORE" "$0" "$@"
+    # `import` must read the USER's keyring, which root cannot unlock: export
+    # the secret to a 0600 temp file first, then re-exec as root to install it.
+    if [[ ${1:-} == import && -n ${2:-} ]]; then
+        tmp=$(mktemp /tmp/agybox-cred.XXXXXX)
+        chmod 600 "$tmp"
+        if command -v secret-tool >/dev/null && \
+           secret-tool lookup service gemini username antigravity > "$tmp" 2>/dev/null && \
+           [[ -s $tmp ]]; then
+            :
+        elif [[ -s $HOME/.gemini/antigravity-cli/antigravity-oauth-token ]]; then
+            cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" > "$tmp"
+        else
+            rm -f "$tmp"
+            echo "agybox: no keyring entry and no token file found — log in first" >&2
+            exit 1
+        fi
+        exec sudo -E AGYBOX_AGYSTORE="$AGYSTORE" AGYBOX_IMPORT_SRC="$tmp" \
+            bash "$SELF" "$@"
+    fi
+    exec sudo -E AGYBOX_AGYSTORE="$AGYSTORE" bash "$SELF" "$@"
 fi
 
 gw_of()    { echo "$NETBASE.$((4 * $1 + 1))"; }
@@ -347,6 +367,20 @@ slot_is_setup() {  # $1=name -> echoes slot if a slot was created for it
     echo "$i"
 }
 
+cmd_import() {  # import <name> — copy the user's existing credential into the slot
+    local name=$1 src=${AGYBOX_IMPORT_SRC:-} i uid d dst
+    i=$(slot_is_setup "$name") || { echo "agybox: no slot for '$name' (run setup first)" >&2; return 1; }
+    [[ -n $src && -s $src ]] || { echo "agybox: no credential source" >&2; return 1; }
+    uid=$(agy_uid "$i"); d=$(slot_dir "$i")
+    dst="$d/home/.gemini/antigravity-cli/antigravity-oauth-token"
+    mkdir -p "$(dirname "$dst")"
+    install -m 600 -o "$uid" -g "$uid" "$src" "$dst"
+    rm -f "$src"
+    echo "agybox: imported credential into slot $i ($(stat -c %s "$dst") bytes) — no OAuth needed"
+    echo "        note: this account's login was ORIGINALLY done on the host; Google has"
+    echo "        already seen that pairing. For a fresh account, log in inside the slot."
+}
+
 cmd_login() {  # login <name> — OAuth happens INSIDE the slot (IP + fingerprint)
     local name=$1 i ns
     shift || true
@@ -434,6 +468,7 @@ cmd_status() {
 case ${1:-} in
     setup)    shift; cmd_setup "$@" ;;
     login)    shift; cmd_login "$@" ;;
+    import)   shift; cmd_import "$@" ;;
     browser)  shift; cmd_browser "$@" ;;
     run)      shift; cmd_run "$@" ;;
     status)   cmd_status ;;

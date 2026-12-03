@@ -77,8 +77,43 @@ agybox.sh status / teardown all
 `agybox.sh run <profile>`，会用 bindings 里的代理自动建槽；但**首次登录仍应
 在槽内完成**，不要沿用主机上的登录态。
 
-`agybox.sh run <账号>` 建槽后若槽内还没有凭据，会提示保留槽内 token——
-此时按上面第 2、3 步在该槽里登录即可。
+### 已有账号：免 OAuth 直接导入
+
+老账号的凭据已经在本机（agy ≥1.5.21 存在 gnome-keyring 里），可以跳过 OAuth：
+
+```bash
+agybox.sh setup  main  127.0.0.1 7911     # 先定出口（7911 = 只绑 silk 的监听口）
+agybox.sh import main                      # keyring → 槽内 token 文件，字节级复制
+agybox.sh run    main -p 'hello'          # 直接可用
+```
+
+`import` 以你的用户身份读 keyring（root 解锁不了用户密钥环），经 0600 临时
+文件交给 root 装进槽内，全程不打印内容。**代价要说清楚**：这个号的登录当初
+是在主机上完成的，Google 在那时就见过「这台机器 + 那个出口」的配对；导入只是
+让后续会话改从槽的出口出去，不能抹掉那次关联。新号想干净，就走上面的槽内
+OAuth。
+
+### 绑定「某个具体节点」的出口
+
+agybox 用的是标准 SOCKS5，所以任何能给出固定出口的东西都行。要把出口钉死在
+Clash/Mihomo 的某个节点（例如 `美国·silk`），给 Mihomo 加一个 `listeners`
+条目——`proxy:` 字段直接把该监听口绑到那个节点，不影响你其它规则：
+
+```yaml
+listeners:
+  - name: agybox-silk
+    type: socks
+    port: 7911
+    listen: 127.0.0.1
+    proxy: 美国·silk
+```
+
+放进 Clash Verge 的 Merge.yaml 可持久化；热加载可用核心的 unix-socket 控制器
+（`PUT /configs?force=true`）。验证出口：
+
+```bash
+curl -s --socks5-hostname 127.0.0.1:7911 https://api.ipify.org
+```
 
 ## 验收
 
