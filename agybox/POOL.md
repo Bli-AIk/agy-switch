@@ -33,7 +33,7 @@ sudo -n .../agybox.sh run jp2 --shell  # 先进 shell
 sudo -n /home/aik/Projects/TempProjects/agy-switch/agybox/agybox.sh quota jp2
 ```
 
-输出账号等级与各窗口剩余百分比（5h / weekly）。
+输出官方 Gemini 额度与第三方（Claude/GPT）额度，含 5h / weekly 两个窗口的剩余百分比和本地重置时间。数据来自 agy 自己的 `/usage`，不额外调接口。
 
 ## 状态与清理
 

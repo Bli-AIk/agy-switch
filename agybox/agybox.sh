@@ -515,71 +515,6 @@ enter_slot() {  # $1=slot mode; rest -> agy args
     if [[ $(stat -c %u "$d/home" 2>/dev/null) != "$runuid" ]]; then
         chown -R "$runuid:$rungid" "$d/home" 2>/dev/null || true
     fi
-    if [[ $mode == quota ]]; then
-        cat > "$d/home/.quota.py" <<'QUOTA_PY'
-import json, os, subprocess, sys
-
-def token():
-    for p in ("~/.gemini/antigravity-cli/antigravity-oauth-token",
-              "~/.gemini/oauth_creds.json"):
-        f = os.path.expanduser(p)
-        if os.path.exists(f):
-            d = json.load(open(f))
-            t = d.get("token", d)
-            if t.get("access_token"):
-                return t["access_token"]
-    sys.exit("no credential in this slot")
-
-def api(path, body, tok):
-    out = subprocess.run(
-        ["curl", "-sS", "--max-time", "40", "-X", "POST",
-         "https://cloudcode-pa.googleapis.com" + path,
-         "-H", "Authorization: Bearer " + tok,
-         "-H", "Content-Type: application/json",
-         "-H", "User-Agent: antigravity/1.5.21",
-         "-d", json.dumps(body)], capture_output=True, text=True)
-    try:
-        return json.loads(out.stdout or "{}")
-    except ValueError:
-        return {"error": {"code": -1, "message": out.stdout[:120]}}
-
-tok = token()
-meta = {"metadata": {"ideType": "ANTIGRAVITY", "pluginType": "GEMINI"}}
-lc = api("/v1internal:loadCodeAssist", meta, tok)
-if (lc.get("error") or {}).get("code") == 401:
-    subprocess.run(["agy", "models"], capture_output=True)   # refreshes token
-    tok = token()
-    lc = api("/v1internal:loadCodeAssist", meta, tok)
-if (lc.get("error") or {}).get("code"):
-    err = lc["error"]
-    sys.exit("quota unavailable: %s %s" % (err.get("code"), err.get("message", "")[:120]))
-
-tier = ((lc.get("paidTier") or {}).get("name")
-        or (lc.get("currentTier") or {}).get("name") or "unknown")
-q = api("/v1internal:retrieveUserQuotaSummary", {}, tok)
-if (q.get("error") or {}).get("code"):
-    err = q["error"]
-    sys.exit("quota unavailable: %s %s" % (err.get("code"), err.get("message", "")[:120]))
-
-print("tier: %s" % tier)
-groups = q.get("groups") or []
-if not groups:
-    print("no quota buckets returned")
-for g in groups:
-    print("")
-    print(g.get("displayName") or "group")
-    for b in g.get("buckets") or []:
-        frac = b.get("remainingFraction")
-        if frac is None:
-            continue
-        pct = round(float(frac) * 100)
-        bar = "#" * (pct // 5) + "-" * (20 - pct // 5)
-        print("  %-8s %s %3d%%  %s" % (b.get("window", "?"), bar, pct,
-                                       b.get("displayName", "")))
-QUOTA_PY
-        chown "$runuid:$rungid" "$d/home/.quota.py"
-        cmd=(python3 /home/agy/.quota.py)
-    fi
     local -a workargs=(--chdir /home/agy)
     local -a pathargs=()
     if [[ -d $wd && $wd != / && $wd != "$HOME" && $wd != /root* \
@@ -775,11 +710,33 @@ cmd_ask() {  # ask <slot> <prompt> — non-interactive call inside the slot
     cmd_run "$slot" -p "$*"
 }
 
-cmd_quota() {  # quota [slot]
-    local name=${1:-jp2} i
-    i=$(slot_is_setup "$name") || { echo "agybox: no slot '$name'" >&2; return 1; }
-    ensure_slot_up "$i" || return 1
-    enter_slot "$i" quota
+cmd_quota() {  # quota [slot] — official quota via agy's own /usage
+    local name=${1:-jp2}
+    slot_is_setup "$name" >/dev/null || { echo "agybox: no slot '$name'" >&2; return 1; }
+    cmd_run "$name" -p '/usage' | python3 -c '
+import sys, datetime
+rows = []
+for line in sys.stdin:
+    parts = line.rstrip("\n").split("\t")
+    if len(parts) < 4 or not parts[2].endswith("%"):
+        continue
+    grp, win, pct, reset = parts[0], parts[1], parts[2], parts[3]
+    if reset.startswith("1970"):
+        reset_s = "-"
+    else:
+        try:
+            dt = datetime.datetime.strptime(reset, "%Y-%m-%dT%H:%M:%SZ")
+            reset_s = dt.replace(tzinfo=datetime.timezone.utc).astimezone().strftime("%m-%d %H:%M")
+        except ValueError:
+            reset_s = reset
+    rows.append((grp, win, pct, reset_s))
+if not rows:
+    sys.exit("no quota rows returned")
+w1 = max(len(r[0]) for r in rows) + 2
+w2 = max(len(r[1]) for r in rows) + 2
+for grp, win, pct, reset_s in rows:
+    print("%-*s%-*s%5s   reset %s" % (w1, grp, w2, win, pct, reset_s))
+'
 }
 
 cmd_teardown() {
