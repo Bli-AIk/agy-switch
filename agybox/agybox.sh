@@ -674,7 +674,7 @@ cmd_run() {  # run <profile> [--shell] [agy args...]
         i=$ENSURED
         copy_credential "$profile" "$i"
     fi
-    echo "agybox: slot $i — $(guest_of $i) — identity '$(<"$(slot_dir $i)/etc/hostname")'" >&2
+    echo "agybox: slot $i ready" >&2
     enter_slot "$i" "$mode" "$@"
 }
 
@@ -705,14 +705,13 @@ cmd_teardown() {
 }
 
 cmd_status() {
-    local i meta
+    local i n
     echo "agybox slots (net $NETBASE.0/24, uplink :$UPLINK_PORT):"
     for i in $(seq 0 $((MAX_SLOTS - 1))); do
         if [[ -e /run/netns/$(ns_name $i) ]]; then
-            meta=""
-            [[ -f $(slot_dir $i)/meta.json ]] && meta=$(tr -d '\n' < "$(slot_dir $i)/meta.json")
-            printf '  slot%d  uplink_alive=%s  %s\n' "$i" \
-                "$(relays_alive "$i" && echo yes || echo NO)" "$meta"
+            n=$(cat "$(slot_dir "$i")/name" 2>/dev/null || echo "?")
+            printf '  slot%d  %-10s %s\n' "$i" "$n" \
+                "$(relays_alive "$i" && echo running || echo stopped)"
         fi
     done
     echo "ip rules:"; ip -4 rule show | grep "pref 5[0-9] " || echo "  (none)"
