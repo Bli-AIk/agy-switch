@@ -244,6 +244,7 @@ ensure_slot() {  # $1=name $2=up_host $3=up_port [$4=user $5=pass] -> sets ENSUR
     start_relays "$i" "$2" "$3" "${4:-}" "${5:-}"
     printf '{"slot":%d,"upstream":"%s","gateway":"%s","guest":"%s","uid":%d}\n' \
         "$i" "$want" "$(gw_of $i)" "$(guest_of $i)" "$(agy_uid $i)" > "$d/meta.json"
+    printf '%s\n' "$1" > "$d/name"
     ENSURED=$i
 }
 
@@ -332,15 +333,66 @@ cmd_setup() {  # name socks_host socks_port [user pass]
     echo "agybox: slot $ENSURED ready ($1) -> socks5://$2:$3"
 }
 
+slot_name_of() {  # $1=slot -> profile name recorded at setup time
+    local f
+    f=$(slot_dir "$1")/name
+    [[ -f $f ]] && cat "$f"
+}
+
+slot_is_setup() {  # $1=name -> echoes slot if a slot was created for it
+    local i
+    i=$(read_map_slot "$1")
+    [[ $i =~ ^[0-9]+$ ]] || return 1
+    [[ -f $(slot_dir "$i")/meta.json ]] || return 1
+    echo "$i"
+}
+
+cmd_login() {  # login <name> — OAuth happens INSIDE the slot (IP + fingerprint)
+    local name=$1 i ns
+    shift || true
+    i=$(slot_is_setup "$name") || {
+        cat >&2 <<EOF
+agybox: no slot named '$name' yet — create it FIRST, with the account's egress:
+  agybox.sh setup $name <socks5_host> <socks5_port> [user] [pass]
+Then:  agybox.sh login $name
+EOF
+        return 1
+    }
+    ns=$(ns_name "$i")
+    echo "agybox: logging in inside slot $i ($(guest_of $i)) — the OAuth request" >&2
+    echo "        and the session will leave from this slot's proxy, not your host." >&2
+    echo "        open the printed URL with:  agybox.sh browser $name '<url>'" >&2
+    echo "        (a browser in the slot, so the localhost callback lands here too)" >&2
+    enter_slot "$i" agy "$@"
+}
+
+cmd_browser() {  # browser <name> [url] — GUI browser routed through the slot
+    local name=$1 url=${2:-} i ns uid d
+    i=$(slot_is_setup "$name") || { echo "agybox: no slot for '$name'" >&2; return 1; }
+    ns=$(ns_name "$i"); uid=$(agy_uid "$i"); d="$(slot_dir "$i")/home/.browser"
+    command -v google-chrome-stable >/dev/null || { echo "agybox: chrome not found" >&2; return 1; }
+    mkdir -p "$d"; chown -R "$uid:$uid" "$d"
+    # Same netns => same egress IP as agy, and localhost:PORT callback reaches
+    # the agy login listener. GUI sockets stay on the host, only net is swapped.
+    exec ip netns exec "$ns" setpriv --reuid="$uid" --regid="$uid" --clear-groups \
+        env HOME="$(slot_dir "$i")/home" DISPLAY="${DISPLAY:-}" \
+        google-chrome-stable --user-data-dir="$d" --no-first-run \
+        --no-default-browser-check --new-window "$url"
+}
+
 cmd_run() {  # run <profile> [--shell] [agy args...]
     local profile=$1 mode=agy; shift
     [[ ${1:-} == --shell ]] && { mode=shell; shift; }
     local cfg i
-    cfg=$(proxy_cfg_for_profile "$profile") || return 1
-    read -r up_host up_port up_user up_pass <<< "$cfg"
-    ensure_slot "$profile" "$up_host" "$up_port" "$up_user" "$up_pass" || return 1
-    i=$ENSURED
-    copy_credential "$profile" "$i"
+    # a slot created by `setup` carries its own upstream: no agy-switch needed
+    i=$(slot_is_setup "$profile") || i=""
+    if [[ -z $i ]]; then
+        cfg=$(proxy_cfg_for_profile "$profile") || return 1
+        read -r up_host up_port up_user up_pass <<< "$cfg"
+        ensure_slot "$profile" "$up_host" "$up_port" "$up_user" "$up_pass" || return 1
+        i=$ENSURED
+        copy_credential "$profile" "$i"
+    fi
     echo "agybox: slot $i — $(guest_of $i) — identity '$(<"$(slot_dir $i)/etc/hostname")'" >&2
     enter_slot "$i" "$mode" "$@"
 }
@@ -381,6 +433,8 @@ cmd_status() {
 
 case ${1:-} in
     setup)    shift; cmd_setup "$@" ;;
+    login)    shift; cmd_login "$@" ;;
+    browser)  shift; cmd_browser "$@" ;;
     run)      shift; cmd_run "$@" ;;
     status)   cmd_status ;;
     teardown) shift; cmd_teardown "${1:-all}" ;;

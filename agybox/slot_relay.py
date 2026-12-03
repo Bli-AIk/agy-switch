@@ -115,8 +115,10 @@ def serve_socks5(client):
         elif atyp == 3:
             ln = recv_exact(client, 1)[0]
             host = recv_exact(client, ln).decode("latin-1")
-        else:                               # no IPv6 in this v4 netns
-            client.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+        else:                               # IPv6: this netns is v4-only.
+            # reply 4 (host unreachable), NOT 8 (address type unsupported):
+            # clients treat 8 as fatal and skip the IPv4 fallback.
+            client.sendall(b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00")
             return
         (port,) = struct.unpack(">H", recv_exact(client, 2))
         up = uplink_connect(host, port)
@@ -155,8 +157,33 @@ def handle_tcp(client):
     splice(client, up)
 
 
+def dns_nodata(query):
+    """Empty (NOERROR, 0 answers) reply for AAAA queries.
+
+    This netns is IPv4-only. Many clients pick the first address family they
+    get and never fall back, so advertising AAAA would break them at the
+    SOCKS hop. Answering NODATA is the standard way to say "v4 only"."""
+    if len(query) < 12:
+        return None
+    qid, _flags, qd = struct.unpack(">HHH", query[:6])
+    i = 12
+    try:
+        while query[i] != 0:
+            i += 1 + query[i]
+        qtype = struct.unpack(">H", query[i + 1:i + 3])[0]
+        question = query[12:i + 5]
+    except (IndexError, struct.error):
+        return None
+    if qtype != 28:                         # only AAAA
+        return None
+    return struct.pack(">HHHHHH", qid, 0x8180, qd, 0, 0, 0) + question
+
+
 def dns_over_uplink(query, timeout=10):
     """TCP DNS through the uplink path: frame (ip,53), then RFC1035 wire."""
+    local = dns_nodata(query)
+    if local is not None:
+        return local
     up = uplink_connect(dns_upstream[0], dns_upstream[1], timeout)
     try:
         up.sendall(struct.pack(">H", len(query)) + query)

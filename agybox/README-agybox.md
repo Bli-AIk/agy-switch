@@ -42,20 +42,27 @@ SOCKS5 代理。不建 rootfs——宿主文件系统只读挂载，账号 HOME 
   绕开 TUN 策略路由（已在 Mihomo 宿主上实测）。
 - **磁盘 ≈ 0**：无 rootfs，只有每槽一个 identity 目录（几 KB）。
 
-## 用法
+## 用法（顺序很重要）
+
+**先配 IP 和指纹，再登录。** 登录本身就是 Google 观察设备/IP 的时刻——先在本机
+登录再把凭据搬进沙箱，等于在登录那一刻就把「这台机器 + 这个 IP」和该账号绑在
+一起，沙箱就白做了。正确顺序：
 
 ```bash
-# 1. agy-switch 里给账号绑代理（v3 bindings，已在 1.1.0 实现）
-agy-switch proxy add                       # 录入代理（SOCKS5）
-agy-switch proxy bind <账号> <代理名>
+# 1) 建槽：绑定该账号的出口（IP 由你提供：SOCKS5 host:port[:user:pass]）
+#    同时生成该槽独立的 machine-id / hostname / UID / HOME
+agybox.sh setup <账号> <socks5_host> <socks5_port> [user] [pass]
 
-# 2. 把账号凭据导出成 agy-switch profile 快照
-#    （agy 1.5.21 在 Linux 上把凭据存进 gnome-keyring，不是文件）
-secret-tool lookup service gemini username antigravity \
-    > ~/.local/share/agy-switch/profiles/<账号>.json
-chmod 600 ~/.local/share/agy-switch/profiles/<账号>.json
+# 2) 在槽内登录 —— OAuth 请求从该槽的代理出去
+agybox.sh login <账号>
 
-# 3. 进沙箱跑 agy（自动建槽、注入身份、复制凭据、锁出口）
+# 3) 把 agy 打印的授权链接交给「同一个槽里的浏览器」打开
+agybox.sh browser <账号> 'https://accounts.google.com/...'
+#    同一 netns 的浏览器 = 同一出口 IP，且回调 localhost:PORT 天然可达；
+#    如果回调没接住，agy 会提示 "Paste the authorization code below:"，
+#    把浏览器地址栏里的 code 粘回去即可。
+
+# 4) 之后正常使用
 agybox.sh run <账号>                  # 交互 TUI
 agybox.sh run <账号> -p '...'         # print 模式
 agybox.sh run <账号> --shell         # 调试 shell
@@ -63,9 +70,15 @@ agybox.sh run <账号> --shell         # 调试 shell
 agybox.sh status / teardown all
 ```
 
-新账号没有快照时：`agybox.sh run <新账号>` 会提示保留槽内现有凭据——
-先 `--shell` 进去跑一次 `agy login` 完成浏览器授权，凭据落在该槽 HOME 的
-token 文件里，之后每次 run 都沿用。
+「绑定 IP」不是 agybox 造 IP，而是**锁出口**：你给一条代理，这个槽的所有
+流量（含 DNS）从此只能走它，fail-closed。不同账号给不同代理，就是一号一出口。
+
+已有 agy-switch profile 的场景（可选）：`proxy bind` 之后直接
+`agybox.sh run <profile>`，会用 bindings 里的代理自动建槽；但**首次登录仍应
+在槽内完成**，不要沿用主机上的登录态。
+
+`agybox.sh run <账号>` 建槽后若槽内还没有凭据，会提示保留槽内 token——
+此时按上面第 2、3 步在该槽里登录即可。
 
 ## 验收
 
