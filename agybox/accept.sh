@@ -126,6 +126,29 @@ check "socks5 mode returns fakeA body"     '[[ "$S5" == *BODY-OK* ]]'
 check "fakeA saw DOMAIN CONNECT"           'grep -q "CONNECT agybox.domain.test:80" "$TMP/fa.log"'
 check "fakeB saw no domain CONNECT"       '! grep -q "agybox.domain.test" "$TMP/fb.log"'
 
+echo "== idle stream survives (10s-timeout regression) =="
+IDLE=$(ip netns exec accbox0 "${STRIP[@]}" timeout 60 python3 - <<'IDLE_PY' 2>/dev/null
+import socket, struct, time
+s = socket.create_connection(("127.0.0.1", 1080), timeout=10)
+s.sendall(b"\x05\x01\x00"); s.recv(2)
+name = b"idle.probe"
+s.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack(">H", 90))
+r = s.recv(4)
+if r[1] != 0:
+    raise SystemExit(1)
+if r[3] == 1:
+    s.recv(6)
+elif r[3] == 3:
+    n = s.recv(1)[0]; s.recv(n + 2)
+else:
+    s.recv(18)
+s.settimeout(None)
+time.sleep(20)
+print(s.recv(16).decode() or "EMPTY")
+IDLE_PY
+)
+check "idle 20s stream still delivered"   '[[ "$IDLE" == "IDLE-OK" ]]'
+
 echo "== per-slot fingerprint isolation (inside bwrap) =="
 FP_A=$(bash "$HERE/agybox.sh" run t_accA --shell -c \
     'printf "%s\n%s\n%s\n%s\n" "$(hostname)" "$(cat /etc/machine-id)" "$(id -u)" "$HOME"; agy --version' 2>/dev/null)

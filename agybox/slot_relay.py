@@ -56,8 +56,19 @@ def frame_target(host, port):
 
 
 def uplink_connect(host, port, timeout=10):
-    """Open the host uplink and frame the target destination."""
+    """Open the host uplink and frame the target destination.
+
+    The connect timeout must be cleared afterwards: splice() blocks on recv(),
+    and a lingering timeout would tear down idle-but-alive streams (model
+    thinking can be silent for minutes). Keepalive handles真 dead peers.
+    """
     s = socket.create_connection((gateway, uplink_port), timeout=timeout)
+    s.settimeout(None)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    if hasattr(socket, "TCP_KEEPIDLE"):
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 15)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 4)
     s.sendall(frame_target(host, port))
     return s
 
@@ -131,6 +142,14 @@ def serve_socks5(client):
             pass
         return
     splice(client, up)
+
+
+def _keepalive(sock):
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        sock.settimeout(None)
+    except OSError:
+        pass
 
 
 def handle_tcp(client):

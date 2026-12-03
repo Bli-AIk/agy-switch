@@ -82,7 +82,14 @@ def handle(client):
         note(f"CONNECT {ip}:{port}")
         client.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("0.0.0.0")
                        + struct.pack(">H", 0))
-        if port == 53:
+        if port == 90:                      # idle-hold probe: stay silent
+            import time as _t
+            _t.sleep(25)
+            try:
+                client.sendall(b"IDLE-OK")
+            except OSError:
+                pass
+        elif port == 53:
             data = b""
             while len(data) < 2:
                 chunk = client.recv(2 - len(data))
