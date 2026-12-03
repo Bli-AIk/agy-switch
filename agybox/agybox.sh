@@ -1,0 +1,388 @@
+#!/usr/bin/env bash
+# agybox — per-account bwrap sandbox + netns egress lock for agy.
+#
+# One profile = one slot = one stable identity (machine-id, hostname, UID,
+# HOME) + one network namespace whose nft ruleset transparently forces ALL
+# TCP through the slot's bound SOCKS5 upstream. No rootfs: the host
+# filesystem is bind-mounted read-only; only the account's HOME is
+# writable. Identity files are created once and kept stable.
+#
+# Slots live on 198.18.252.0/24 (inside the Clash/Mihomo fake-ip range
+# 198.18.0.0/15 on purpose); per-slot ip rules pin guest<->gateway traffic
+# to the main table so transparent-proxy TUN policy routes are bypassed.
+#
+# Usage:
+#   agybox.sh run <profile> [--shell] [agy args...]
+#   agybox.sh setup <name> <socks_host> <socks_port> [user] [pass]
+#   agybox.sh status
+#   agybox.sh teardown <name|slotN|all>
+set -euo pipefail
+
+HERE=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd -P)
+STORE=/var/lib/agybox
+RUN=/run/agybox
+NETBASE=198.18.252          # slot i: gateway .(4i+1), guest .(4i+2), /30
+UPLINK_PORT=3128
+UID_BASE=32001               # slot i: agy uid 32001+2i, egress uid 32002+2i
+MAX_SLOTS=8
+AGYSTORE="${AGYBOX_AGYSTORE:-$HOME/.local/share/agy-switch}"
+
+if [[ $EUID != 0 ]]; then
+    exec sudo -E AGYBOX_AGYSTORE="$AGYSTORE" "$0" "$@"
+fi
+
+gw_of()    { echo "$NETBASE.$((4 * $1 + 1))"; }
+guest_of() { echo "$NETBASE.$((4 * $1 + 2))"; }
+agy_uid()  { echo $((UID_BASE + 2 * $1)); }
+egr_uid()  { echo $((UID_BASE + 2 * $1 + 1)); }
+ns_name()  { echo "agybox$1"; }
+host_link(){ echo "agybox${1}h"; }
+peer_link(){ echo "agybox${1}p"; }
+slot_dir() { echo "$STORE/slots/slot$1"; }
+map_file=$STORE/map.json
+
+read_map_slot() {  # $1=profile -> slot index or empty
+    [[ -f $map_file ]] || return 0
+    python3 -c 'import json,sys
+try: d=json.load(open(sys.argv[1]))
+except Exception: d={}
+v=d.get(sys.argv[2],"")
+print(v if isinstance(v,int) else "")' "$map_file" "$1"
+}
+map_has_slot() {  # $1=slot -> 0 if some profile uses it
+    [[ -f $map_file ]] || return 1
+    python3 -c 'import json,sys
+try: d=json.load(open(sys.argv[1]))
+except Exception: sys.exit(1)
+sys.exit(0 if int(sys.argv[2]) in d.values() else 1)' "$map_file" "$1"
+}
+write_map_slot() {  # $1=profile $2=slot
+    python3 - "$map_file" "$1" "$2" <<'PY'
+import json, sys, os
+path, profile, slot = sys.argv[1:4]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+try:
+    d = json.load(open(path))
+except Exception:
+    d = {}
+d[profile] = int(slot)
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(d, f, indent=1)
+PY
+}
+
+install_lib() {  # relay scripts must be readable by the slot uids — the user's
+                 # home may be mode 700, so we stage them under $STORE/lib.
+    mkdir -p "$STORE/lib"
+    for f in slot_relay.py host_uplink.py; do
+        if [[ $HERE/slot_relay.py -nt $STORE/lib/$f || ! -f $STORE/lib/$f ]]; then
+            cp "$HERE/$f" "$STORE/lib/$f"
+            chmod 755 "$STORE/lib/$f"
+        fi
+    done
+}
+
+alloc_slot() {  # $1=profile -> sets ALLOC (existing, else lowest free)
+    local have i
+    ALLOC=""
+    have=$(read_map_slot "$1")
+    if [[ $have =~ ^[0-9]+$ ]] && (( have < MAX_SLOTS )); then ALLOC=$have; return 0; fi
+    for i in $(seq 0 $((MAX_SLOTS - 1))); do
+        if ! map_has_slot "$i" && [[ ! -d $(slot_dir $i) ]]; then
+            write_map_slot "$1" "$i"; ALLOC=$i; return 0
+        fi
+    done
+    echo "agybox: no free slot (max $MAX_SLOTS)" >&2; return 1
+}
+
+make_identity() {  # $1=slot $2=name — created ONCE, kept stable
+    local d etc uid
+    d=$(slot_dir $1); etc=$d/etc
+    mkdir -p "$etc" "$d/home"
+    if [[ -f $etc/machine-id ]]; then     # stable identity: never regenerate
+        chown -R "$(agy_uid $1):$(agy_uid $1)" "$d/home" 2>/dev/null || true
+        return 0
+    fi
+    uid=$(agy_uid $1)
+    local hn mid
+    hn="agybox-$(echo "$2" | tr -c 'a-zA-Z0-9' '-')-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    mid=$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    printf '%s\n' "$hn"                                        > "$etc/hostname"
+    printf '127.0.0.1 localhost %s\n::1 localhost\n' "$hn"      > "$etc/hosts"
+    printf '%s\n' "$mid"                                       > "$etc/machine-id"
+    printf 'nameserver 1.1.1.1\n'                             > "$etc/resolv.conf"
+    printf 'agy:x:%s:%s:agy:/home/agy:/bin/bash\n' "$uid" "$uid" > "$etc/passwd"
+    printf 'agy:x:%s:\n' "$uid"                                > "$etc/group"
+    printf 'passwd: files\ngroup: files\nhosts: files dns\n'   > "$etc/nsswitch.conf"
+    mkdir -p "$d/home/.gemini/antigravity-cli" "$d/home/.config"
+    chown -R "$uid:$uid" "$d/home"
+    chmod 700 "$d/home"
+}
+
+start_netns() {  # $1=slot (idempotent)
+    local i=$1 ns gw guest pref
+    ns=$(ns_name $i); gw=$(gw_of $i); guest=$(guest_of $i); pref=$((50 + i))
+    [[ ! -e /run/netns/$ns ]] || return 0
+    [[ ! -e /sys/class/net/$(host_link $i) ]] || { echo "agybox: leftover link $(host_link $i)" >&2; return 1; }
+    ip netns add "$ns"
+    ip link add "$(host_link $i)" type veth peer name "$(peer_link $i)" netns "$ns"
+    ip -n "$ns" link set lo up
+    ip -n "$ns" address add "$guest/30" dev "$(peer_link $i)"
+    ip -n "$ns" link set "$(peer_link $i)" up
+    ip -n "$ns" route add default via "$gw" dev "$(peer_link $i)" onlink
+    ip netns exec "$ns" nft -f - <<EOF
+table inet agybox_out {
+  chain translate {
+    type nat hook output priority -100; policy accept;
+    meta skuid $(egr_uid $i) return
+    ip daddr 127.0.0.0/8 return
+    meta l4proto udp udp dport 53 redirect to :1053
+    meta l4proto tcp tcp dport 53 redirect to :1053
+    meta l4proto tcp redirect to :1080
+  }
+  chain restrict {
+    type filter hook output priority 0; policy drop;
+    oifname "lo" accept
+    ct status dnat accept
+    meta skuid $(egr_uid $i) ip daddr $gw tcp dport $UPLINK_PORT accept
+  }
+  chain inbound {
+    type filter hook input priority 0; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+  }
+}
+EOF
+    # host side: per-slot input chain — only the uplink port is reachable
+    nft list table inet agybox_host >/dev/null 2>&1 || nft add table inet agybox_host
+    if ! nft list chain inet agybox_host "in_slot$i" >/dev/null 2>&1; then
+        nft add chain inet agybox_host "in_slot$i" "{ type filter hook input priority -20; policy accept; }"
+    fi
+    nft add rule inet agybox_host "in_slot$i" iifname "$(host_link $i)" ip daddr "$gw" tcp dport "$UPLINK_PORT" accept
+    nft add rule inet agybox_host "in_slot$i" iifname "$(host_link $i)" drop
+    ip address add "$gw/30" dev "$(host_link $i)"
+    ip link set "$(host_link $i)" up
+    [[ -w /proc/sys/net/ipv4/conf/$(host_link $i)/rp_filter ]] && \
+        echo 2 > "/proc/sys/net/ipv4/conf/$(host_link $i)/rp_filter" || true
+    # bypass transparent-proxy TUN policy routes (Clash/Mihomo fake-ip range)
+    ip -4 rule del pref "$pref" to "$guest/32" lookup main 2>/dev/null || true
+    ip -4 rule del pref "$pref" from "$guest/32" lookup main 2>/dev/null || true
+    ip -4 rule add pref "$pref" to "$guest/32" lookup main
+    ip -4 rule add pref "$pref" from "$guest/32" lookup main
+    mkdir -p "/etc/netns/$ns"
+    printf 'nameserver 1.1.1.1\n' > "/etc/netns/$ns/resolv.conf"
+}
+
+stop_netns() {  # $1=slot — removes ONLY this slot's rules
+    local i=$1 ns pref
+    ns=$(ns_name $i); pref=$((50 + i))
+    [[ -e /run/netns/$ns ]] && ip netns del "$ns"
+    if nft list chain inet agybox_host "in_slot$i" >/dev/null 2>&1; then
+        nft flush chain inet agybox_host "in_slot$i"
+        nft delete chain inet agybox_host "in_slot$i"
+    fi
+    ip -4 rule del pref "$pref" to "$(guest_of $i)/32" lookup main 2>/dev/null || true
+    ip -4 rule del pref "$pref" from "$(guest_of $i)/32" lookup main 2>/dev/null || true
+    rm -rf "/etc/netns/$ns"
+}
+
+relays_alive() {  # $1=slot
+    local pf pid
+    for pf in "$RUN/relay-slot$1.pid" "$RUN/uplink-slot$1.pid"; do
+        [[ -f $pf ]] || return 1
+        read -r pid < "$pf"
+        [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null || return 1
+    done
+}
+
+start_relays() {  # $1=slot $2=up_host $3=up_port [$4=user $5=pass]
+    local i=$1 ns gw logdir
+    ns=$(ns_name $i); gw=$(gw_of $i)
+    logdir=$STORE/logs; mkdir -p "$logdir" "$RUN"
+    install_lib
+    setsid nohup ip netns exec "$ns" setpriv --reuid=$(egr_uid $i) \
+        --regid=$(egr_uid $i) --clear-groups \
+        python3 "$STORE/lib/slot_relay.py" "$gw" "$UPLINK_PORT" \
+        >> "$logdir/relay-slot$i.log" 2>&1 < /dev/null &
+    echo $! > "$RUN/relay-slot$i.pid"
+    setsid nohup python3 "$STORE/lib/host_uplink.py" "$gw" "$UPLINK_PORT" "$2" "$3" "${4:-}" "${5:-}" \
+        >> "$logdir/uplink-slot$i.log" 2>&1 < /dev/null &
+    echo $! > "$RUN/uplink-slot$i.pid"
+    sleep 1.0
+    kill -0 "$(cat "$RUN/relay-slot$i.pid")" 2>/dev/null || { echo "agybox: slot relay died (see $logdir/relay-slot$i.log)" >&2; return 1; }
+    kill -0 "$(cat "$RUN/uplink-slot$i.pid")" 2>/dev/null || { echo "agybox: host uplink died (see $logdir/uplink-slot$i.log)" >&2; return 1; }
+}
+
+stop_relays() {  # $1=slot
+    local pf pid
+    for pf in "$RUN/relay-slot$1.pid" "$RUN/uplink-slot$1.pid"; do
+        if [[ -f $pf ]]; then
+            read -r pid < "$pf"
+            kill "$pid" 2>/dev/null || true
+            rm -f "$pf"
+        fi
+    done
+    return 0
+}
+
+ensure_slot() {  # $1=name $2=up_host $3=up_port [$4=user $5=pass] -> sets ENSURED
+    local i d meta_up
+    ENSURED=""
+    alloc_slot "$1" || return 1
+    i=$ALLOC
+    d=$(slot_dir $i)
+    make_identity "$i" "$1"
+    start_netns "$i"
+    meta_up=""
+    [[ -f $d/meta.json ]] && meta_up=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["upstream"])' "$d/meta.json" 2>/dev/null || true)
+    local want="socks5://$2:$3"
+    if [[ $meta_up == "$want" ]] && relays_alive "$i"; then
+        ENSURED=$i; return 0
+    fi
+    stop_relays "$i"; sleep 0.3
+    start_relays "$i" "$2" "$3" "${4:-}" "${5:-}"
+    printf '{"slot":%d,"upstream":"%s","gateway":"%s","guest":"%s","uid":%d}\n' \
+        "$i" "$want" "$(gw_of $i)" "$(guest_of $i)" "$(agy_uid $i)" > "$d/meta.json"
+    ENSURED=$i
+}
+
+proxy_cfg_for_profile() {  # $1=profile -> "host port user pass"
+    local db="$AGYSTORE/proxy.json"
+    [[ -f $db ]] || { echo "agybox: no $db — run 'agy-switch proxy add' first" >&2; return 1; }
+    python3 - "$db" "$1" <<'PY'
+import json, sys
+db, profile = json.load(open(sys.argv[1])), sys.argv[2]
+name = (db.get("bindings") or {}).get(profile)
+if name is None:
+    sys.exit(f"agybox: profile '{profile}' is not bound — run 'agy-switch proxy bind {profile} <proxy>'")
+cfg = (db.get("proxies") or {}).get(name)
+if cfg is None:
+    sys.exit(f"agybox: profile '{profile}' binds missing proxy '{name}'")
+proto = (cfg.get("protocol") or "").lower()
+if proto not in ("socks5", "socks5h"):
+    sys.exit(f"agybox: proxy '{name}' is {proto or 'http'} — agybox requires SOCKS5")
+print(cfg.get("host",""), cfg.get("port",""), cfg.get("username") or "", cfg.get("password") or "")
+PY
+}
+
+copy_credential() {  # $1=profile $2=slot — opaque byte copy, never printed
+    local src="$AGYSTORE/profiles/$1.json" dst uid
+    if [[ ! -s $src ]]; then
+        # no snapshot (agy >=1.5.21 keeps creds in the keyring, not files):
+        # keep whatever credential already lives in the slot HOME so an
+        # in-slot `agy login` can populate it
+        echo "agybox: no profile snapshot '$1' — keeping existing slot token" >&2
+        return 0
+    fi
+    uid=$(agy_uid $2)
+    dst="$(slot_dir $2)/home/.gemini/antigravity-cli/antigravity-oauth-token"
+    cat "$src" > "$dst"          # byte-for-byte; contents never parsed or logged
+    chown "$uid:$uid" "$dst"; chmod 600 "$dst"
+}
+
+enter_slot() {  # $1=slot mode; rest -> agy args
+    local i=$1 mode=$2; shift 2
+    local d etc uid ns hn
+    d=$(slot_dir $i); etc=$d/etc; uid=$(agy_uid $i); ns=$(ns_name $i)
+    hn=$(<"$etc/hostname")
+    local -a cmd=(agy "$@")
+    [[ $mode == shell ]] && cmd=(bash -li "$@")
+    exec ip netns exec "$ns" \
+        setpriv --reuid="$uid" --regid="$uid" --clear-groups \
+        bwrap \
+        --ro-bind /usr /usr \
+        --symlink usr/lib /lib --symlink usr/bin /bin \
+        --symlink usr/lib64 /lib64 --symlink usr/sbin /sbin \
+        --ro-bind /etc/ssl /etc/ssl \
+        --ro-bind-try /etc/ca-certificates /etc/ca-certificates \
+        --ro-bind-try /etc/pki /etc/pki \
+        --ro-bind /usr/lib/os-release /etc/os-release \
+        --ro-bind /etc/localtime /etc/localtime \
+        --ro-bind "$etc/hostname" /etc/hostname \
+        --ro-bind "$etc/hosts" /etc/hosts \
+        --ro-bind "$etc/machine-id" /etc/machine-id \
+        --ro-bind "$etc/resolv.conf" /etc/resolv.conf \
+        --ro-bind "$etc/passwd" /etc/passwd \
+        --ro-bind "$etc/group" /etc/group \
+        --ro-bind "$etc/nsswitch.conf" /etc/nsswitch.conf \
+        --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp --dir /run \
+        --bind "$d/home" /home/agy \
+        --unshare-pid --unshare-ipc --unshare-uts --die-with-parent \
+        --clearenv \
+        --hostname "$hn" \
+        --setenv HOME /home/agy --setenv USER agy --setenv LOGNAME agy \
+        --setenv SHELL /bin/bash \
+        --setenv PATH /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        --setenv TERM "${TERM:-xterm-256color}" \
+        --setenv http_proxy socks5://127.0.0.1:1080 \
+        --setenv https_proxy socks5://127.0.0.1:1080 \
+        --setenv all_proxy socks5://127.0.0.1:1080 \
+        --setenv HTTP_PROXY socks5://127.0.0.1:1080 \
+        --setenv HTTPS_PROXY socks5://127.0.0.1:1080 \
+        --setenv ALL_PROXY socks5://127.0.0.1:1080 \
+        --setenv NO_PROXY localhost,127.0.0.1,::1 \
+        --setenv no_proxy localhost,127.0.0.1,::1 \
+        --chdir /home/agy \
+        "${cmd[@]}"
+}
+
+cmd_setup() {  # name socks_host socks_port [user pass]
+    ensure_slot "$@" || return 1
+    echo "agybox: slot $ENSURED ready ($1) -> socks5://$2:$3"
+}
+
+cmd_run() {  # run <profile> [--shell] [agy args...]
+    local profile=$1 mode=agy; shift
+    [[ ${1:-} == --shell ]] && { mode=shell; shift; }
+    local cfg i
+    cfg=$(proxy_cfg_for_profile "$profile") || return 1
+    read -r up_host up_port up_user up_pass <<< "$cfg"
+    ensure_slot "$profile" "$up_host" "$up_port" "$up_user" "$up_pass" || return 1
+    i=$ENSURED
+    copy_credential "$profile" "$i"
+    echo "agybox: slot $i — $(guest_of $i) — identity '$(<"$(slot_dir $i)/etc/hostname")'" >&2
+    enter_slot "$i" "$mode" "$@"
+}
+
+cmd_teardown() {
+    local target=${1:-all} i
+    if [[ $target == all ]]; then
+        for i in $(seq 0 $((MAX_SLOTS - 1))); do
+            [[ -e /run/netns/$(ns_name $i) ]] || continue
+            stop_relays "$i"; stop_netns "$i"
+            echo "agybox: slot $i torn down"
+        done
+        return 0
+    fi
+    if [[ $target =~ ^slot([0-9]+)$ ]]; then
+        i=${target#slot}; stop_relays "$i"; stop_netns "$i"
+        echo "agybox: slot $i torn down"; return 0
+    fi
+    i=$(read_map_slot "$target")
+    [[ $i =~ ^[0-9]+$ ]] || { echo "agybox: no slot named '$target'" >&2; return 1; }
+    stop_relays "$i"; stop_netns "$i"
+    echo "agybox: slot $i ($target) torn down"
+}
+
+cmd_status() {
+    local i meta
+    echo "agybox slots (net $NETBASE.0/24, uplink :$UPLINK_PORT):"
+    for i in $(seq 0 $((MAX_SLOTS - 1))); do
+        if [[ -e /run/netns/$(ns_name $i) ]]; then
+            meta=""
+            [[ -f $(slot_dir $i)/meta.json ]] && meta=$(tr -d '\n' < "$(slot_dir $i)/meta.json")
+            printf '  slot%d  uplink_alive=%s  %s\n' "$i" \
+                "$(relays_alive "$i" && echo yes || echo NO)" "$meta"
+        fi
+    done
+    echo "ip rules:"; ip -4 rule show | grep "pref 5[0-9] " || echo "  (none)"
+}
+
+case ${1:-} in
+    setup)    shift; cmd_setup "$@" ;;
+    run)      shift; cmd_run "$@" ;;
+    status)   cmd_status ;;
+    teardown) shift; cmd_teardown "${1:-all}" ;;
+    *) sed -n '2,15p' "$0"; exit 2 ;;
+esac
