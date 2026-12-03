@@ -33,7 +33,22 @@ sudo -n .../agybox.sh run jp2 --shell  # 先进 shell
 sudo -n /home/aik/Projects/TempProjects/agy-switch/agybox/agybox.sh quota jp2
 ```
 
-输出官方 Gemini 额度与第三方（Claude/GPT）额度，含 5h / weekly 两个窗口的剩余百分比和本地重置时间。数据来自 agy 自己的 `/usage`，不额外调接口。
+输出示例：
+
+```
+Gemini Models          Weekly Limit Remaining       87%   reset 12-10 18:48
+Gemini Models          Five Hour Limit Remaining   100%   reset 12-04 11:48
+Claude and GPT models  Weekly Limit Remaining      100%   reset -
+Claude and GPT models  Five Hour Limit Remaining   100%   reset -
+```
+
+说明：
+
+- 数据来自 agy 自己的 `/usage`，在槽内执行，用池账号的凭据与出口；
+- `Gemini Models` 是官方额度，`Claude and GPT models` 是第三方额度，两者都要看；
+- `reset` 是窗口重置时间（本地时区）；第三方的重置时间上游没给，显示 `-`；
+- token 过期会自动刷新（先跑一次 `agy models`），不需要手动处理；
+- 额度耗尽时调用会返回 `RESOURCE_EXHAUSTED` / `429`，报错里带 `Resets in ...`，以那个为准。
 
 ## 状态与清理
 
