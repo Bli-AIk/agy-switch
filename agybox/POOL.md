@@ -1,58 +1,54 @@
 # agybox 用法
 
-沙箱化的 agy 运行器。一条命令进入隔离环境跑 agy，工作目录挂载在沙箱内。
+沙箱化的 agy 运行器。当前目录会原样挂载进沙箱，agy 看到的文件与你看到的一致。
+
+命令已预授权，**直接用 `sudo -n`，不需要密码、不会弹提示**。
+
+## 非交互调用（自动化首选）
+
+```bash
+cd /path/to/project
+sudo -n /home/aik/Projects/TempProjects/agy-switch/agybox/agybox.sh ask jp2 '<提示词>'
+```
+
+等价于沙箱内 `agy -p '<提示词>'`；stdout / stderr / 退出码原样透传。
+
+需要透传其他 agy 参数时：
+
+```bash
+sudo -n .../agybox.sh run jp2 -p '<提示词>' --effort low
+```
 
 ## 进入交互
 
 ```bash
 cd /path/to/project
-sudo /path/to/agybox/agybox.sh run <slot>
+sudo -n .../agybox.sh run jp2          # 直接进 agy TUI
+sudo -n .../agybox.sh run jp2 --shell  # 先进 shell
 ```
 
-- `<slot>` 是槽位名（见 `status`）。
-- 当前目录按**原路径**挂载进沙箱，agy 看到的文件与当前目录一致。
-- 加 `--shell` 先进入 shell，再自行运行 `agy`。
+## 状态与清理
 
 ```bash
-sudo /path/to/agybox/agybox.sh run <slot> --shell
+sudo -n .../agybox.sh status
+sudo -n .../agybox.sh teardown jp2
+sudo -n .../agybox.sh teardown all
 ```
 
-## 非交互调用
+## 错误处理
 
-```bash
-sudo /path/to/agybox/agybox.sh ask <slot> '<提示词>'
-```
+| 现象 | 处理 |
+|---|---|
+| `authentication required` | 报告人类，不要尝试导出凭据 |
+| `PERMISSION_DENIED` / `Verification required` | 把链接原样交给人类 |
+| `RESOURCE_EXHAUSTED` / `429` | 停止并报告，不要重试刷请求 |
+| `TLS ... certificate` | 报告并附 `status` 输出 |
+| `Cannot open network namespace` | 重试一次（会自愈），仍失败再报告 |
+| `agybox: slot relay died` | 重试一次；仍失败把报错原文交回 |
 
-等价于在沙箱内执行 `agy -p '<提示词>'`，stdout/stderr/退出码原样传递。
-需要透传其它 agy 参数时用 `run`：
+## 约定
 
-```bash
-sudo /path/to/agybox/agybox.sh run <slot> -p '<提示词>' --effort low
-```
-
-## 查看与清理
-
-```bash
-sudo /path/to/agybox/agybox.sh status        # 槽位与网络状态
-sudo /path/to/agybox/agybox.sh teardown <slot>   # 停止单个槽
-sudo /path/to/agybox/agybox.sh teardown all      # 全部停止
-```
-
-槽位身份与状态是持久的，`teardown` 只停运行时，不会重建身份。
-
-## 退出码与错误
-
-| 现象 | 含义 | 处理 |
-|---|---|---|
-| `authentication required` | 凭据失效 | 重新登录，不要导出/复制凭据 |
-| `PERMISSION_DENIED` / `Verification required` | 上游要求账号验证 | 把链接交给人类处理 |
-| `RESOURCE_EXHAUSTED` / `429` | 额度窗口耗尽 | 停止并报告，不要重试刷请求 |
-| `TLS ... certificate` | 链路问题 | 报告并附 `status` 输出 |
-| `Cannot open network namespace` | 槽被清理 | 重试一次（自愈），仍失败再报告 |
-
-## 调用约定
-
-- 同一槽位**串行**使用，不要并发起多个进程。
-- 提示词作为 argv 传入，不要拼接成 shell 字符串再交给 `sh -c`。
-- 不要读取、打印或转发沙箱内的凭据文件。
-- 不要绕过 agybox 在宿主机直接运行 `agy`（会使用另一套凭据与本工具无关）。
+- 同一槽位串行，一次只跑一个进程。
+- 提示词作为 argv 传入，不要拼成 shell 字符串交给 `sh -c`。
+- 不读取、不打印、不转发沙箱内的凭据文件。
+- 不要试图读取工具源码或状态目录（无权限，且没有必要）。
