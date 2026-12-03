@@ -393,16 +393,16 @@ start_relays() {  # $1=slot $2=up_host $3=up_port [$4=user $5=pass]
     # transient systemd units: a plain nohup child dies with the caller's
     # session cgroup, which silently cut the slot network whenever the
     # invoking shell/agent went away
-    systemctl stop "agybox-relay-slot$i.service" >/dev/null 2>&1 || true
-    systemctl stop "agybox-uplink-slot$i.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "agybox-relay-slot$i.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "agybox-uplink-slot$i.service" >/dev/null 2>&1 || true
-    systemd-run --unit="agybox-relay-slot$i" --collect --quiet \
+    systemctl stop "${NETPREFIX}-relay-slot$i.service" >/dev/null 2>&1 || true
+    systemctl stop "${NETPREFIX}-uplink-slot$i.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "${NETPREFIX}-relay-slot$i.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "${NETPREFIX}-uplink-slot$i.service" >/dev/null 2>&1 || true
+    systemd-run --unit="${NETPREFIX}-relay-slot$i" --collect --quiet \
         --property=Restart=always --property=RestartSec=2 \
         ip netns exec "$ns" setpriv --reuid="$(egr_uid $i)" --regid="$(egr_uid $i)" \
         --clear-groups python3 "$RUN/lib/slot$i/slot_relay.py" "$gw" "$UPLINK_PORT" \
         || { echo "agybox: cannot start slot relay" >&2; return 1; }
-    systemd-run --unit="agybox-uplink-slot$i" --collect --quiet \
+    systemd-run --unit="${NETPREFIX}-uplink-slot$i" --collect --quiet \
         --property=Restart=always --property=RestartSec=2 \
         python3 /usr/local/lib/agybox/host_uplink.py "$gw" "$UPLINK_PORT" "$2" "$3" "${4:-}" "${5:-}" \
         || { echo "agybox: cannot start host uplink" >&2; return 1; }
@@ -412,10 +412,10 @@ start_relays() {  # $1=slot $2=up_host $3=up_port [$4=user $5=pass]
 
 stop_relays() {  # $1=slot
     local i=$1
-    systemctl stop "agybox-relay-slot$i.service" >/dev/null 2>&1 || true
-    systemctl stop "agybox-uplink-slot$i.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "agybox-relay-slot$i.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "agybox-uplink-slot$i.service" >/dev/null 2>&1 || true
+    systemctl stop "${NETPREFIX}-relay-slot$i.service" >/dev/null 2>&1 || true
+    systemctl stop "${NETPREFIX}-uplink-slot$i.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "${NETPREFIX}-relay-slot$i.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "${NETPREFIX}-uplink-slot$i.service" >/dev/null 2>&1 || true
     rm -f "$RUN/relay-slot$i.pid" "$RUN/uplink-slot$i.pid"
     # processes from before the systemd migration hold 1080/3128; a new unit
     # would fail to bind and exit silently, leaving a stale-but-working slot
@@ -503,6 +503,18 @@ enter_slot() {  # $1=slot mode; rest -> agy args
     # Mount the caller's project at its ORIGINAL absolute path so `agy -p` sees
     # the same files it would on the host. Never bind $HOME or / (too broad).
     local wd="${AGYBOX_WORKDIR:-$PWD}"
+    # Run as the workspace owner: agy must be able to write where the human
+    # writes, and files it creates should belong to that user. Falls back to
+    # the slot uid for paths we cannot stat.
+    local runuid=$uid rungid=$uid
+    if [[ -d $wd ]]; then
+        local _o
+        _o=$(stat -c '%u:%g' "$wd" 2>/dev/null || true)
+        [[ -n $_o ]] && { runuid=${_o%%:*}; rungid=${_o##*:}; }
+    fi
+    if [[ $(stat -c %u "$d/home" 2>/dev/null) != "$runuid" ]]; then
+        chown -R "$runuid:$rungid" "$d/home" 2>/dev/null || true
+    fi
     local -a workargs=(--chdir /home/agy)
     local -a pathargs=()
     if [[ -d $wd && $wd != / && $wd != "$HOME" && $wd != /root* \
@@ -570,7 +582,7 @@ enter_slot() {  # $1=slot mode; rest -> agy args
         --setenv no_proxy localhost,127.0.0.1,::1 \
         "${pathargs[@]}" \
         "${workargs[@]}" \
-        /usr/bin/setpriv --reuid="$uid" --regid="$uid" --clear-groups \
+        /usr/bin/setpriv --reuid="$runuid" --regid="$rungid" --clear-groups \
         "${cmd[@]}"
 }
 

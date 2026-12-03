@@ -165,7 +165,17 @@ check "hostnames differ per slot"        '[[ "$HN_A" != "$HN_B" ]]'
 check "machine-ids differ per slot"      '[[ "$MID_A" != "$MID_B" ]]'
 check "machine-id differs from host"     '[[ "$MID_A" != "$HOST_MID" && "$MID_B" != "$HOST_MID" ]]'
 check "slot0 machine-id is hex32"        '[[ "$MID_A" =~ ^[0-9a-f]{32}$ ]]'
-check "uids differ per slot (A=$UID_A B=$UID_B)" '[[ "$UID_A" == 32001 && "$UID_B" == 32003 ]]'
+# the sandbox now runs as the WORKSPACE OWNER (so writes land as that user),
+# not as a fixed per-slot uid
+mkdir -p "$TMP/wsA" "$TMP/wsB"
+chown 32001:32001 "$TMP/wsA" 2>/dev/null || true
+chown 32003:32003 "$TMP/wsB" 2>/dev/null || true
+UA=$( cd "$TMP/wsA" && bash "$HERE/agybox.sh" run t_accA --shell -c 'id -u' 2>/dev/null )
+UB=$( cd "$TMP/wsB" && bash "$HERE/agybox.sh" run t_accB --shell -c 'id -u' 2>/dev/null )
+check "sandbox runs as workspace owner (A=$UA B=$UB)" '[[ "$UA" == 32001 && "$UB" == 32003 ]]'
+( cd "$TMP/wsA" && bash "$HERE/agybox.sh" run t_accA --shell -c 'echo ok > w.txt' >/dev/null 2>&1 )
+check "workspace is writable as its owner" '[[ -f "$TMP/wsA/w.txt" && $(stat -c %u "$TMP/wsA/w.txt") == 32001 ]]'
+
 check "HOME isolated in slot"            '[[ "$HOM_A" == "/home/agy" ]]'
 check "agy runs inside sandbox"          '[[ "$AGYV_A" == *"1.5.21"* ]] || [[ "$AGYV_A" == agy* ]]'
 
