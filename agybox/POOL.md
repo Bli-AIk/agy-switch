@@ -27,6 +27,14 @@ sudo -n .../agybox.sh run jp2          # 直接进 agy TUI
 sudo -n .../agybox.sh run jp2 --shell  # 先进 shell
 ```
 
+## 查看额度
+
+```bash
+sudo -n /home/aik/Projects/TempProjects/agy-switch/agybox/agybox.sh quota jp2
+```
+
+输出账号等级与各窗口剩余百分比（5h / weekly）。
+
 ## 状态与清理
 
 ```bash
