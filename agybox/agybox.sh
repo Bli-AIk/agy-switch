@@ -93,15 +93,22 @@ with os.fdopen(fd, "w") as f:
 PY
 }
 
-install_lib() {  # relay scripts must be readable by the slot uids — the user's
-                 # home may be mode 700, so we stage them under $STORE/lib.
-    mkdir -p "$STORE/lib"
-    for f in slot_relay.py host_uplink.py; do
-        if [[ $HERE/slot_relay.py -nt $STORE/lib/$f || ! -f $STORE/lib/$f ]]; then
-            cp "$HERE/$f" "$STORE/lib/$f"
-            chmod 755 "$STORE/lib/$f"
-        fi
-    done
+install_lib() {  # $1=slot
+    # Sources must stay unreadable to the login user, yet the in-namespace relay
+    # runs as that slot's egress uid. So: the uplink (root) lives in a 0700 root
+    # dir, and each slot gets its own copy of the relay owned by its egress uid
+    # with mode 0500 — nobody else can read it.
+    local i=$1 lib=/usr/local/lib/agybox
+    mkdir -p "$lib"; chmod 700 "$lib"
+    if [[ $HERE/host_uplink.py -nt $lib/host_uplink.py || ! -f $lib/host_uplink.py ]]; then
+        install -m 500 -o root -g root "$HERE/host_uplink.py" "$lib/host_uplink.py"
+    fi
+    local d=$RUN/lib/slot$i
+    mkdir -p "$d"
+    chmod 711 "$RUN" "$RUN/lib" "$d"
+    if [[ $HERE/slot_relay.py -nt $d/slot_relay.py || ! -f $d/slot_relay.py ]]; then
+        install -m 500 -o "$(egr_uid $i)" -g "$(egr_uid $i)" "$HERE/slot_relay.py" "$d/slot_relay.py"
+    fi
 }
 
 alloc_slot() {  # $1=profile -> sets ALLOC (existing, else lowest free)
@@ -382,13 +389,13 @@ start_relays() {  # $1=slot $2=up_host $3=up_port [$4=user $5=pass]
     local i=$1 ns gw logdir
     ns=$(ns_name $i); gw=$(gw_of $i)
     logdir=$STORE/logs; mkdir -p "$logdir" "$RUN"
-    install_lib
+    install_lib "$i"
     setsid nohup ip netns exec "$ns" setpriv --reuid=$(egr_uid $i) \
         --regid=$(egr_uid $i) --clear-groups \
-        python3 "$STORE/lib/slot_relay.py" "$gw" "$UPLINK_PORT" \
+        python3 "$RUN/lib/slot$i/slot_relay.py" "$gw" "$UPLINK_PORT" \
         >> "$logdir/relay-slot$i.log" 2>&1 < /dev/null &
     echo $! > "$RUN/relay-slot$i.pid"
-    setsid nohup python3 "$STORE/lib/host_uplink.py" "$gw" "$UPLINK_PORT" "$2" "$3" "${4:-}" "${5:-}" \
+    setsid nohup python3 /usr/local/lib/agybox/host_uplink.py "$gw" "$UPLINK_PORT" "$2" "$3" "${4:-}" "${5:-}" \
         >> "$logdir/uplink-slot$i.log" 2>&1 < /dev/null &
     echo $! > "$RUN/uplink-slot$i.pid"
     sleep 1.0
