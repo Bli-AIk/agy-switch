@@ -386,36 +386,43 @@ except OSError:
 }
 
 start_relays() {  # $1=slot $2=up_host $3=up_port [$4=user $5=pass]
-    local i=$1 ns gw logdir
+    local i=$1 ns gw
     ns=$(ns_name $i); gw=$(gw_of $i)
-    logdir=$STORE/logs; mkdir -p "$logdir" "$RUN"
+    mkdir -p "$STORE/logs" "$RUN"
     install_lib "$i"
-    setsid nohup ip netns exec "$ns" setpriv --reuid=$(egr_uid $i) \
-        --regid=$(egr_uid $i) --clear-groups \
-        python3 "$RUN/lib/slot$i/slot_relay.py" "$gw" "$UPLINK_PORT" \
-        >> "$logdir/relay-slot$i.log" 2>&1 < /dev/null &
-    echo $! > "$RUN/relay-slot$i.pid"
-    setsid nohup python3 /usr/local/lib/agybox/host_uplink.py "$gw" "$UPLINK_PORT" "$2" "$3" "${4:-}" "${5:-}" \
-        >> "$logdir/uplink-slot$i.log" 2>&1 < /dev/null &
-    echo $! > "$RUN/uplink-slot$i.pid"
-    sleep 1.0
-    kill -0 "$(cat "$RUN/relay-slot$i.pid")" 2>/dev/null || { echo "agybox: slot relay died (see $logdir/relay-slot$i.log)" >&2; return 1; }
-    kill -0 "$(cat "$RUN/uplink-slot$i.pid")" 2>/dev/null || { echo "agybox: host uplink died (see $logdir/uplink-slot$i.log)" >&2; return 1; }
+    # transient systemd units: a plain nohup child dies with the caller's
+    # session cgroup, which silently cut the slot network whenever the
+    # invoking shell/agent went away
+    systemctl stop "agybox-relay-slot$i.service" >/dev/null 2>&1 || true
+    systemctl stop "agybox-uplink-slot$i.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "agybox-relay-slot$i.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "agybox-uplink-slot$i.service" >/dev/null 2>&1 || true
+    systemd-run --unit="agybox-relay-slot$i" --collect --quiet \
+        --property=Restart=always --property=RestartSec=2 \
+        ip netns exec "$ns" setpriv --reuid="$(egr_uid $i)" --regid="$(egr_uid $i)" \
+        --clear-groups python3 "$RUN/lib/slot$i/slot_relay.py" "$gw" "$UPLINK_PORT" \
+        || { echo "agybox: cannot start slot relay" >&2; return 1; }
+    systemd-run --unit="agybox-uplink-slot$i" --collect --quiet \
+        --property=Restart=always --property=RestartSec=2 \
+        python3 /usr/local/lib/agybox/host_uplink.py "$gw" "$UPLINK_PORT" "$2" "$3" "${4:-}" "${5:-}" \
+        || { echo "agybox: cannot start host uplink" >&2; return 1; }
+    sleep 1.2
+    relays_alive "$i" || { echo "agybox: slot network did not come up" >&2; return 1; }
 }
 
-stop_relays() {  # $1=slot — kill by pidfile AND by exact script+gateway
-    local i=$1 pf pid gw
-    gw=$(gw_of $i)
-    for pf in "$RUN/relay-slot$i.pid" "$RUN/uplink-slot$i.pid"; do
-        if [[ -f $pf ]]; then
-            read -r pid < "$pf"
-            kill "$pid" 2>/dev/null || true
-            rm -f "$pf"
-        fi
-    done
+stop_relays() {  # $1=slot
+    local i=$1
+    systemctl stop "agybox-relay-slot$i.service" >/dev/null 2>&1 || true
+    systemctl stop "agybox-uplink-slot$i.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "agybox-relay-slot$i.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "agybox-uplink-slot$i.service" >/dev/null 2>&1 || true
+    rm -f "$RUN/relay-slot$i.pid" "$RUN/uplink-slot$i.pid"
+    # processes from before the systemd migration hold 1080/3128; a new unit
+    # would fail to bind and exit silently, leaving a stale-but-working slot
+    local gw; gw=$(gw_of "$i")
     pkill -f "slot_relay.py $gw " 2>/dev/null || true
     pkill -f "host_uplink.py $gw $UPLINK_PORT" 2>/dev/null || true
-    sleep 0.2
+    sleep 0.4
     return 0
 }
 
