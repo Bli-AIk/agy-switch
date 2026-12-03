@@ -63,9 +63,28 @@ asw                  # 选账号 → Enter → 直接进入 agy
 | `agy-switch logout [名字] [--revoke]` | 从本机移除账号（`--revoke` 同时吊销 OAuth 授权） |
 | `agy-switch proxy` | 交互式代理管理器 |
 | `agy-switch proxy status` | 纯文本代理 + 网络状态 |
-| `agy-switch proxy on [名字]` / `off` | 非交互启用 / 关闭代理 |
+| `agy-switch proxy on [名字]` / `off` | 设置 / 关闭未绑定配置的全局兜底 |
+| `agy-switch proxy bind <配置> <代理>` | 给配置绑定代理 |
+| `agy-switch proxy unbind <配置>` | 移除绑定，恢复使用全局兜底 |
+| `agy-switch proxy bindings` | 列出所有配置绑定 |
+| `agy-switch proxy delete <代理>` | 删除没有被绑定的代理 |
 | `agy-switch bridge [status\|stop]` | 查看 / 停止 SOCKS 代理使用的本地转换代理（自动启动） |
 | `agy-switch --version` | 打印版本号 |
+
+### 配置级网络出口
+
+```bash
+agy-switch proxy bind work office
+agy-switch proxy bind personal home
+agy-switch use work
+agy-switch proxy status
+```
+
+先在代理管理器中创建 `office` 和 `home`，再把它们绑定到已有配置。切换配置后，新启动的 agy 使用该配置绑定的代理。未绑定配置使用全局兜底，全局兜底关闭时走直连。V2 的 `proxy.json` 会自动升级到 V3，保留原有代理、全局兜底和 shim 路径，绑定表初始为空。
+
+切换出口前需要关闭正在运行的 agy 会话。同出口切换会保留会话正在运行的提示。切换到不同的 SOCKS 上游会替换 bridge，切到直连、HTTP 代理或过期阻断状态会停止 bridge。绑定的代理缺失、配置无效或 bridge 无法启动时，shim 会报错终止启动。未绑定配置遇到 bridge 启动失败时，会打印诊断并导出原始 SOCKS URL。是否允许过期后直连由代理的过期策略决定。
+
+后续计划在 agy 明确报告额度耗尽时，按用户配置的顺序选择备用配置，并沿用出口校验与切换事务。届时还需要确定冷却、恢复和当前会话退出的规则。这一版的配置选择由用户发起。
 
 ### 代理管理器按键
 
@@ -78,13 +97,13 @@ asw                  # 选账号 → Enter → 直接进入 agy
 - **配置（profile）**就是 agy OAuth 凭证的快照，切换即把快照写回。token 从不出现在命令行或输出里。agy 用到的所有凭证位置都支持：macOS 图形桌面下的系统钥匙串（go-keyring 条目，service `gemini` / account `antigravity`）、`~/.gemini/antigravity-cli/antigravity-oauth-token`（Linux，以及 SSH 会话下的 macOS）、旧版 gemini-cli 风格的 `~/.gemini/oauth_creds.json`。在 agy 已登录的机器上首次运行会自动把当前登录收养为第一个账号。
 - 数据存放在 `~/.local/share/agy-switch/`（账号快照、额度缓存、代理配置）。
 - 启用代理后，agy-switch 会在 `~/.local/bin/agy` 安装一个小 shim：先注入代理环境变量，再 exec 真正的 `agy`。如果你自己在 shell 里 export 了 `http_proxy`/`https_proxy`，你的设置优先。
-- **SOCKS 代理经本地转换代理（bridge）转发。** agy 运行的所有命令（shell 命令、`gh`、`git`、`npm` 等）都会继承代理环境变量，而很多工具不认 `socks5h://`：`gh` 等用 Go ≤ 1.22 编译的程序会报 `error connecting to socks5h`，npm 和 Node 根本不支持 SOCKS。因此当前代理是 SOCKS 时，shim 改为导出 `http://agy-switch:<token>@127.0.0.1:<端口>`：一个按需启动的小 HTTP 代理，把每个请求经你的 SOCKS 代理转发出去，域名交给远端解析（与 `socks5h` 相同）。它只监听本机，需要每台机器随机生成的 token（共用主机上的其他用户无法蹭用你的代理），重启后端口不变，修改代理配置无需重启 agy，空闲且没有 agy 在运行时自动退出。SOCKS 账号密码不会出现在子进程的环境变量里。用 `agy-switch bridge status` / `stop` 查看或停止，日志在 `~/.local/share/agy-switch/bridge.log`。
+- **SOCKS 代理经本地转换代理（bridge）转发。** agy 运行的所有命令（shell 命令、`gh`、`git`、`npm` 等）都会继承代理环境变量，而很多工具不认 `socks5h://`：`gh` 等用 Go ≤ 1.22 编译的程序会报 `error connecting to socks5h`，npm 和 Node 根本不支持 SOCKS。因此当前代理是 SOCKS 时，shim 改为导出 `http://agy-switch:<token>@127.0.0.1:<端口>`：一个按需启动的小 HTTP 代理，把每个请求经你的 SOCKS 代理转发出去，域名交给远端解析（与 `socks5h` 相同）。它只监听本机，需要每台机器随机生成的 token（共用主机上的其他用户无法蹭用你的代理），重启后端口不变，按当前配置解析上游，空闲且没有 agy 在运行时自动退出。SOCKS 账号密码不会出现在子进程的环境变量里。用 `agy-switch bridge status` / `stop` 查看或停止，日志在 `~/.local/share/agy-switch/bridge.log`。
 - 额度读取自 agy 的本地状态并后台刷新；刷新失败时显示缓存值。
 
 ## 卸载
 
 ```bash
-agy-switch proxy off            # 停止注入代理
+agy-switch proxy off            # 关闭全局兜底
 npm uninstall -g agy-switch     # 或：rm ~/.local/bin/agy-switch ~/.local/bin/asw
 rm -rf ~/.local/share/agy-switch
 # 如果 ~/.local/bin/agy 是 agy-switch 的 shim（文件头有注明），一并删除
@@ -93,6 +112,12 @@ rm -rf ~/.local/share/agy-switch
 ## 参与贡献
 
 欢迎 Issue 和 Pull Request。整个 CLI 就是一个零依赖的 Python 单文件（`bin/agy-switch`）——读懂它，改它，发 PR。
+
+在 Linux 上运行离线验收（需允许创建用户、网络和 PID 命名空间）。
+
+```bash
+unshare -Urnpf --mount-proc sh -c 'ip link set lo up && exec python3 tests/accept-profile-proxy.py'
+```
 
 ## 许可证
 

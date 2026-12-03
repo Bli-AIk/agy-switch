@@ -63,9 +63,28 @@ In the picker: `↑`/`↓` move, `Enter` switch & launch agy, `r` refresh quotas
 | `agy-switch logout [name] [--revoke]` | Remove an account from this machine (`--revoke` also kills the OAuth grant) |
 | `agy-switch proxy` | Interactive proxy manager |
 | `agy-switch proxy status` | Plain proxy + network status |
-| `agy-switch proxy on [name]` / `off` | Enable / disable a proxy non-interactively |
+| `agy-switch proxy on [name]` / `off` | Set or disable the global fallback for unbound profiles |
+| `agy-switch proxy bind <profile> <proxy>` | Bind a profile to a named proxy |
+| `agy-switch proxy unbind <profile>` | Remove a binding and use the global fallback |
+| `agy-switch proxy bindings` | List all profile bindings |
+| `agy-switch proxy delete <proxy>` | Delete a proxy with no bindings |
 | `agy-switch bridge [status\|stop]` | Inspect / stop the local bridge used for SOCKS proxies (started automatically) |
 | `agy-switch --version` | Print version |
+
+### Per-profile exits
+
+```bash
+agy-switch proxy bind work office
+agy-switch proxy bind personal home
+agy-switch use work
+agy-switch proxy status
+```
+
+Create `office` and `home` in the proxy manager, then bind them to existing profiles. Newly launched agy sessions use the selected profile's proxy. An unbound profile uses the global fallback, or goes direct when the fallback is off. The v2 `proxy.json` upgrades automatically to v3 with an empty binding table and preserves the saved proxies, global fallback and shim paths.
+
+Close running agy sessions before switching to a different exit. A switch that keeps the same exit retains the running-session notice. Changing SOCKS upstream replaces the bridge. Switching to direct, HTTP or expiry blocking stops it. The shim rejects startup if a bound proxy is missing or invalid, or if its bridge cannot start. For an unbound profile, a bridge startup failure prints diagnostics and exports the raw SOCKS URL. Each proxy's expiry policy controls whether agy can go direct after expiry.
+
+A future phase would react to an explicit quota-exhausted response from agy by selecting the next eligible profile in a user-defined order and reusing the exit validation and switch transaction. It still needs rules for cooldown, recovery and closing the current session. Profile selection is manual in this release.
 
 ### Proxy manager keys
 
@@ -78,13 +97,13 @@ Add flow asks only for `server`, `port`, `username?`, `password?` — the protoc
 - A **profile** is a snapshot of agy's OAuth credential. Switching writes the snapshot back. Tokens never appear on the command line or in output. Every credential location agy uses is supported: the macOS login keychain on GUI desktops (go-keyring item, service `gemini` / account `antigravity`), `~/.gemini/antigravity-cli/antigravity-oauth-token` (Linux, and macOS over SSH), and the legacy gemini-cli-style `~/.gemini/oauth_creds.json`. First run on a machine where agy is already logged in adopts that login as the first profile automatically.
 - Data lives in `~/.local/share/agy-switch/` (profiles, quota cache, proxy configs).
 - When a proxy is enabled, agy-switch installs a tiny shim at `~/.local/bin/agy` that exports the proxy environment and then execs the real `agy`. Your shell's own `http_proxy`/`https_proxy` still wins if you exported them.
-- **SOCKS proxies go through a local bridge.** Everything agy runs (its shell commands, `gh`, `git`, `npm`, …) inherits the proxy variables, and many tools can't use a `socks5h://` URL from them — `gh` and other binaries built with Go ≤ 1.22 fail with `error connecting to socks5h`, npm and Node don't speak SOCKS at all. So for a SOCKS proxy the shim exports `http://agy-switch:<token>@127.0.0.1:<port>` instead: a small HTTP proxy, started on demand, that forwards every request through your SOCKS proxy with remote DNS (like `socks5h`). It listens on localhost only, requires a random per-install token (other users on a shared host can't use your proxy), keeps the same port across restarts, picks up proxy edits without restarting agy, and exits once idle with no agy running. Your SOCKS credentials never appear in child processes' environment. `agy-switch bridge status` / `stop` inspect it; its log is `~/.local/share/agy-switch/bridge.log`.
+- **SOCKS proxies go through a local bridge.** Everything agy runs (its shell commands, `gh`, `git`, `npm`, …) inherits the proxy variables, and many tools can't use a `socks5h://` URL from them — `gh` and other binaries built with Go ≤ 1.22 fail with `error connecting to socks5h`, npm and Node don't speak SOCKS at all. So for a SOCKS proxy the shim exports `http://agy-switch:<token>@127.0.0.1:<port>` instead: a small HTTP proxy, started on demand, that forwards every request through your SOCKS proxy with remote DNS (like `socks5h`). It listens on localhost only, requires a random per-install token (other users on a shared host can't use your proxy), keeps the same port across restarts, resolves the selected profile’s upstream, and exits once idle with no agy running. Your SOCKS credentials never appear in child processes' environment. `agy-switch bridge status` / `stop` inspect it; its log is `~/.local/share/agy-switch/bridge.log`.
 - Quotas are read from agy's local state and refreshed in the background; cached values are shown when refresh fails.
 
 ## Uninstall
 
 ```bash
-agy-switch proxy off            # stop injecting the proxy
+agy-switch proxy off            # disable the global fallback
 npm uninstall -g agy-switch     # or: rm ~/.local/bin/agy-switch ~/.local/bin/asw
 rm -rf ~/.local/share/agy-switch
 # if ~/.local/bin/agy is the agy-switch shim, remove it too (it says so in its header)
@@ -93,6 +112,12 @@ rm -rf ~/.local/share/agy-switch
 ## Contributing
 
 Issues and pull requests are welcome. The whole CLI is a single dependency-free Python file (`bin/agy-switch`) — read it, hack it, send a PR.
+
+Run the offline acceptance suite on Linux with user, network and PID namespaces enabled.
+
+```bash
+unshare -Urnpf --mount-proc sh -c 'ip link set lo up && exec python3 tests/accept-profile-proxy.py'
+```
 
 ## License
 

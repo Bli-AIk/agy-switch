@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.0
+
+- Bind profiles to named proxies with `proxy bind`, `proxy unbind` and
+  `proxy bindings`. Show bindings in the account list and report the effective
+  proxy and global fallback in `proxy status`.
+- Migrate proxy configuration to v3. Renaming or logging out a profile updates
+  its binding. Proxy deletion lists any profiles that still use it.
+- Reject exit changes while agy sessions are running. On a profile switch,
+  update the shim environment and replace or stop the SOCKS bridge as needed.
+  Restore the prior exit when synchronization fails.
+- Surface invalid bindings and bridge errors. Bound launches fail when the
+  bridge cannot start. Unbound launches retain the warning and raw SOCKS URL.
+- Planned next phase: use an explicit quota-exhausted signal to select the next
+  eligible profile from a user-ordered list, with cooldown and recovery rules.
+  This release uses manual profile selection.
+
 ## 1.0.6
 
 - Fix tools run inside agy breaking behind a SOCKS proxy. The shim exported
