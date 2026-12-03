@@ -45,6 +45,8 @@ sudo -n .../agybox.sh teardown all
 | `TLS ... certificate` | 报告并附 `status` 输出 |
 | `Cannot open network namespace` | 重试一次（会自愈），仍失败再报告 |
 | `agybox: slot relay died` | 重试一次；仍失败把报错原文交回 |
+| 槽内无网络 / `slot relay died` | `teardown <slot>` 后重跑 `run`；仍不行报告 |
+| 出口节点掉线 | `systemctl restart agybox-egress@config`（已配 restart=always） |
 
 ## 约定
 
