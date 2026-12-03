@@ -632,6 +632,12 @@ cmd_run() {  # run <profile> [--shell] [agy args...]
     enter_slot "$i" "$mode" "$@"
 }
 
+cmd_ask() {  # ask <slot> <prompt> — non-interactive call inside the slot
+    local slot=$1; shift
+    [[ -n $slot && $# -gt 0 ]] || { echo "usage: agybox.sh ask <slot> <prompt>" >&2; return 2; }
+    cmd_run "$slot" -p "$*"
+}
+
 cmd_teardown() {
     local target=${1:-all} i
     if [[ $target == all ]]; then
@@ -672,6 +678,7 @@ case ${1:-} in
     import)   shift; cmd_import "$@" ;;
     browser)  shift; cmd_browser "$@" ;;
     run)      shift; cmd_run "$@" ;;
+    ask)      shift; cmd_ask "$@" ;;
     status)   cmd_status ;;
     teardown) shift; cmd_teardown "${1:-all}" ;;
     *) sed -n '2,15p' "$0"; exit 2 ;;
