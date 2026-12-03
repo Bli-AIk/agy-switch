@@ -20,9 +20,10 @@ set -euo pipefail
 
 SELF=$(readlink -f -- "$0")
 HERE=$(dirname -- "$SELF")
-STORE=/var/lib/agybox
-RUN=/run/agybox
-NETBASE=198.18.252          # slot i: gateway .(4i+1), guest .(4i+2), /30
+STORE="${AGYBOX_STORE:-/var/lib/agybox}"
+RUN="${AGYBOX_RUN:-/run/agybox}"
+NETBASE="${AGYBOX_NETBASE:-198.18.252}"   # slot i: gateway .(4i+1), guest .(4i+2), /30
+NETPREFIX="${AGYBOX_NET_PREFIX:-agybox}"  # netns/link prefix (keep <= 8 chars)
 UPLINK_PORT=3128
 UID_BASE=32001               # slot i: agy uid 32001+2i, egress uid 32002+2i
 MAX_SLOTS=8
@@ -55,9 +56,9 @@ gw_of()    { echo "$NETBASE.$((4 * $1 + 1))"; }
 guest_of() { echo "$NETBASE.$((4 * $1 + 2))"; }
 agy_uid()  { echo $((UID_BASE + 2 * $1)); }
 egr_uid()  { echo $((UID_BASE + 2 * $1 + 1)); }
-ns_name()  { echo "agybox$1"; }
-host_link(){ echo "agybox${1}h"; }
-peer_link(){ echo "agybox${1}p"; }
+ns_name()  { echo "${NETPREFIX}$1"; }
+host_link(){ echo "${NETPREFIX}${1}h"; }
+peer_link(){ echo "${NETPREFIX}${1}p"; }
 slot_dir() { echo "$STORE/slots/slot$1"; }
 map_file=$STORE/map.json
 
@@ -140,11 +141,140 @@ make_identity() {  # $1=slot $2=name — created ONCE, kept stable
     chmod 700 "$d/home"
 }
 
+ensure_hw_profile() {  # $1=slot $2=name — stable fake hardware, ~0 bytes
+    local d etc
+    d=$(slot_dir $1); etc=$d/etc
+    [[ -f $etc/meminfo && -f $etc/cpuinfo ]] && return 0
+    python3 - "$etc" "$2" <<'PYH'
+import glob, os, random, sys
+etc, name = sys.argv[1], sys.argv[2]
+r = random.SystemRandom()
+
+# total RAM is one of the strongest "same machine" tells: never repeat it
+# across slots either
+used_mem = set()
+for f in glob.glob(os.path.join(etc, "..", "..", "slot*/etc/meminfo")):
+    try:
+        for line in open(f):
+            if line.startswith("MemTotal:"):
+                used_mem.add(int(line.split()[1]))
+                break
+    except OSError:
+        pass
+mem_pool = [m for m in (8192, 16384, 32768, 12288, 24576) if m * 1024 not in used_mem]
+mem_mb = r.choice(mem_pool or [8192, 16384, 32768])
+models = [
+    ("Intel(R) Core(TM) i7-1165G7 @ 2.80GHz", "GenuineIntel", 8),
+    ("Intel(R) Core(TM) i5-1240P", "GenuineIntel", 16),
+    ("Intel(R) Core(TM) i7-10750H CPU @ 2.60GHz", "GenuineIntel", 12),
+    ("Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz", "GenuineIntel", 12),
+    ("AMD Ryzen 5 5600U with Radeon Graphics", "AuthenticAMD", 12),
+    ("AMD Ryzen 7 4800H with Radeon Graphics", "AuthenticAMD", 16),
+    ("AMD Ryzen 5 4600H with Radeon Graphics", "AuthenticAMD", 12),
+    ("Intel(R) Core(TM) i7-11800H @ 2.30GHz", "GenuineIntel", 16),
+]
+# never mirror the host CPU, and never reuse another slot's model: a repeated
+# model string is exactly the correlation signal we are trying to remove.
+host_model = ""
+try:
+    for line in open("/proc/cpuinfo"):
+        if line.startswith("model name"):
+            host_model = line.split(":", 1)[1].strip()
+            break
+except OSError:
+    pass
+used = set()
+
+for f in glob.glob(os.path.join(etc, "..", "..", "slot*/etc/cpuinfo")):
+    try:
+        with open(f) as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    used.add(line.split(":", 1)[1].strip())
+                    break
+    except OSError:
+        pass
+pool = [m for m in models if m[0] != host_model and m[0] not in used]
+if not pool:
+    pool = [m for m in models if m[0] != host_model] or models
+model, vendor, cores = r.choice(pool)
+mhz = round(r.uniform(1800, 3200), 3)
+
+total_kb = mem_mb * 1024
+free_kb = int(total_kb * r.uniform(0.10, 0.30))
+avail_kb = int(total_kb * r.uniform(0.35, 0.65))
+buf_kb = int(total_kb * r.uniform(0.01, 0.04))
+cached_kb = int(total_kb * r.uniform(0.20, 0.45))
+swap_kb = 0
+
+lines = [
+    f"MemTotal:       {total_kb:8d} kB",
+    f"MemFree:        {free_kb:8d} kB",
+    f"MemAvailable:   {avail_kb:8d} kB",
+    f"Buffers:        {buf_kb:8d} kB",
+    f"Cached:         {cached_kb:8d} kB",
+    "SwapCached:            0 kB",
+    f"SwapTotal:      {swap_kb:8d} kB",
+    "SwapFree:              0 kB",
+    f"Dirty:              {int(total_kb*0.0002):8d} kB",
+    f"Writeback:                0 kB",
+    "AnonPages:                 0 kB",
+    f"Mapped:             {int(total_kb*0.02):8d} kB",
+    f"Shmem:              {int(total_kb*0.01):8d} kB",
+    "Slab:                      0 kB",
+    "PageTables:                0 kB",
+    f"CommitLimit:    {int(total_kb*0.8):8d} kB",
+    f"Committed_AS:   {int(total_kb*0.25):8d} kB",
+]
+open(etc + "/meminfo", "w").write("\n".join(lines) + "\n")
+
+flags = ("fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 "
+         "clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc "
+         "rep_good nopl xtopology cpuid pni pclmulqdq ssse3 fma cx16 pcid sse4_1 "
+         "sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch "
+         "invpcid_single ssbd ibrs ibpb stibp fsgsbase bmi1 avx2 smep bmi2 erms "
+         "invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 "
+         "arat umip pku ospke md_clear")
+blocks = []
+for i in range(cores):
+    blocks.append("\n".join([
+        f"processor\t: {i}",
+        f"vendor_id\t: {vendor}",
+        "cpu family\t: 25" if vendor == "AuthenticAMD" else "cpu family\t: 6",
+        f"model\t\t: {r.randint(60, 160)}",
+        f"model name\t: {model}",
+        "stepping\t: 1",
+        f"cpu MHz\t\t: {mhz}",
+        "cache size\t: 512 KB",
+        f"physical id\t: 0",
+        f"siblings\t: {cores}",
+        f"core id\t\t: {i // 2}",
+        f"cpu cores\t: {max(1, cores // 2)}",
+        f"flags\t\t: {flags}",
+    ]))
+open(etc + "/cpuinfo", "w").write("\n\n".join(blocks) + "\n")
+PYH
+    # timezone: keep the human's real one by default (a TZ that contradicts the
+    # egress IP is itself a signal); override per slot with AGYBOX_TZ.
+    if [[ ! -f $etc/timezone ]]; then
+        echo "${AGYBOX_TZ:-$(cat /etc/timezone 2>/dev/null || echo Asia/Shanghai)}" > "$etc/timezone"
+    fi
+    if [[ ! -f $etc/localtime ]]; then
+        cp "/usr/share/zoneinfo/$(cat "$etc/timezone")" "$etc/localtime" 2>/dev/null || \
+            cp /etc/localtime "$etc/localtime"
+    fi
+    chmod 644 "$etc/meminfo" "$etc/cpuinfo" "$etc/timezone" "$etc/localtime"
+}
+
 start_netns() {  # $1=slot (idempotent)
     local i=$1 ns gw guest pref
     ns=$(ns_name $i); gw=$(gw_of $i); guest=$(guest_of $i); pref=$((50 + i))
-    [[ ! -e /run/netns/$ns ]] || return 0
-    [[ ! -e /sys/class/net/$(host_link $i) ]] || { echo "agybox: leftover link $(host_link $i)" >&2; return 1; }
+    # healthy only if the namespace, its veth and the gateway address all exist
+    if [[ -e /run/netns/$ns ]] && ip link show "$(host_link $i)" >/dev/null 2>&1 \
+       && ip -4 addr show dev "$(host_link $i)" 2>/dev/null | grep -q "$gw/"; then
+        return 0
+    fi
+    stop_netns "$i" 2>/dev/null || true    # clear leftovers from an unclean exit
     ip netns add "$ns"
     ip link add "$(host_link $i)" type veth peer name "$(peer_link $i)" netns "$ns"
     ip -n "$ns" link set lo up
@@ -198,6 +328,11 @@ stop_netns() {  # $1=slot — removes ONLY this slot's rules
     local i=$1 ns pref
     ns=$(ns_name $i); pref=$((50 + i))
     [[ -e /run/netns/$ns ]] && ip netns del "$ns"
+    # deleting the ns usually takes the veth peer with it; when it does not the
+    # host link survives with its address and blocks the next create
+    if ip link show "$(host_link $i)" >/dev/null 2>&1; then
+        ip link del "$(host_link $i)" 2>/dev/null || true
+    fi
     if nft list chain inet agybox_host "in_slot$i" >/dev/null 2>&1; then
         nft flush chain inet agybox_host "in_slot$i"
         nft delete chain inet agybox_host "in_slot$i"
@@ -207,13 +342,22 @@ stop_netns() {  # $1=slot — removes ONLY this slot's rules
     rm -rf "/etc/netns/$ns"
 }
 
-relays_alive() {  # $1=slot
-    local pf pid
-    for pf in "$RUN/relay-slot$1.pid" "$RUN/uplink-slot$1.pid"; do
-        [[ -f $pf ]] || return 1
-        read -r pid < "$pf"
-        [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null || return 1
-    done
+relays_alive() {  # $1=slot — functional probe, never trusts pidfiles
+    local i=$1 ns gw
+    ns=$(ns_name $i); gw=$(gw_of $i)
+    [[ -e /run/netns/$ns ]] || return 1
+    ip netns exec "$ns" python3 -c '
+import socket, sys
+try:
+    socket.create_connection(("127.0.0.1", 1080), 1.5).close()
+except OSError:
+    sys.exit(1)' 2>/dev/null || return 1
+    python3 -c '
+import socket, sys
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), 1.5).close()
+except OSError:
+    sys.exit(1)' "$gw" "$UPLINK_PORT" 2>/dev/null || return 1
 }
 
 start_relays() {  # $1=slot $2=up_host $3=up_port [$4=user $5=pass]
@@ -234,15 +378,19 @@ start_relays() {  # $1=slot $2=up_host $3=up_port [$4=user $5=pass]
     kill -0 "$(cat "$RUN/uplink-slot$i.pid")" 2>/dev/null || { echo "agybox: host uplink died (see $logdir/uplink-slot$i.log)" >&2; return 1; }
 }
 
-stop_relays() {  # $1=slot
-    local pf pid
-    for pf in "$RUN/relay-slot$1.pid" "$RUN/uplink-slot$1.pid"; do
+stop_relays() {  # $1=slot — kill by pidfile AND by exact script+gateway
+    local i=$1 pf pid gw
+    gw=$(gw_of $i)
+    for pf in "$RUN/relay-slot$i.pid" "$RUN/uplink-slot$i.pid"; do
         if [[ -f $pf ]]; then
             read -r pid < "$pf"
             kill "$pid" 2>/dev/null || true
             rm -f "$pf"
         fi
     done
+    pkill -f "slot_relay.py $gw " 2>/dev/null || true
+    pkill -f "host_uplink.py $gw $UPLINK_PORT" 2>/dev/null || true
+    sleep 0.2
     return 0
 }
 
@@ -253,6 +401,7 @@ ensure_slot() {  # $1=name $2=up_host $3=up_port [$4=user $5=pass] -> sets ENSUR
     i=$ALLOC
     d=$(slot_dir $i)
     make_identity "$i" "$1"
+    ensure_hw_profile "$i" "$1"
     start_netns "$i"
     meta_up=""
     [[ -f $d/meta.json ]] && meta_up=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["upstream"])' "$d/meta.json" 2>/dev/null || true)
@@ -262,8 +411,17 @@ ensure_slot() {  # $1=name $2=up_host $3=up_port [$4=user $5=pass] -> sets ENSUR
     fi
     stop_relays "$i"; sleep 0.3
     start_relays "$i" "$2" "$3" "${4:-}" "${5:-}"
-    printf '{"slot":%d,"upstream":"%s","gateway":"%s","guest":"%s","uid":%d}\n' \
-        "$i" "$want" "$(gw_of $i)" "$(guest_of $i)" "$(agy_uid $i)" > "$d/meta.json"
+    python3 - "$d/meta.json" "$i" "$want" "$(gw_of $i)" "$(guest_of $i)" "$(agy_uid $i)" \
+        "${4:-}" "${5:-}" <<'PYM'
+import json, os, sys
+path, slot, up, gw, guest, uid, user, pw = sys.argv[1:9]
+meta = {"slot": int(slot), "upstream": up, "gateway": gw, "guest": guest,
+        "uid": int(uid), "user": user, "pass": pw}
+os.makedirs(os.path.dirname(path), exist_ok=True)
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(meta, f)
+PYM
     printf '%s\n' "$1" > "$d/name"
     ENSURED=$i
 }
@@ -306,10 +464,15 @@ enter_slot() {  # $1=slot mode; rest -> agy args
     local i=$1 mode=$2; shift 2
     local d etc uid ns hn
     d=$(slot_dir $i); etc=$d/etc; uid=$(agy_uid $i); ns=$(ns_name $i)
+    ensure_hw_profile "$i" ""      # idempotent: older slots get one on demand
     hn=$(<"$etc/hostname")
     local -a cmd=(agy "$@")
     [[ $mode == shell ]] && cmd=(bash -li "$@")
-    exec ip netns exec "$ns" \
+    # keep sched affinity consistent with the fake cpuinfo: nproc reads the
+    # affinity mask, /proc/cpuinfo is ours — a mismatch is a signal by itself.
+    local cores
+    cores=$(grep -c '^processor' "$etc/cpuinfo")
+    exec ip netns exec "$ns" taskset -c "0-$((cores - 1))" \
         setpriv --reuid="$uid" --regid="$uid" --clear-groups \
         bwrap \
         --ro-bind /usr /usr \
@@ -319,7 +482,7 @@ enter_slot() {  # $1=slot mode; rest -> agy args
         --ro-bind-try /etc/ca-certificates /etc/ca-certificates \
         --ro-bind-try /etc/pki /etc/pki \
         --ro-bind /usr/lib/os-release /etc/os-release \
-        --ro-bind /etc/localtime /etc/localtime \
+        --ro-bind "$etc/localtime" /etc/localtime \
         --ro-bind "$etc/hostname" /etc/hostname \
         --ro-bind "$etc/hosts" /etc/hosts \
         --ro-bind "$etc/machine-id" /etc/machine-id \
@@ -328,6 +491,8 @@ enter_slot() {  # $1=slot mode; rest -> agy args
         --ro-bind "$etc/group" /etc/group \
         --ro-bind "$etc/nsswitch.conf" /etc/nsswitch.conf \
         --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp --dir /run \
+        --ro-bind "$etc/meminfo" /proc/meminfo \
+        --ro-bind "$etc/cpuinfo" /proc/cpuinfo \
         --bind "$d/home" /home/agy \
         --unshare-pid --unshare-ipc --unshare-uts --die-with-parent \
         --clearenv \
@@ -336,6 +501,7 @@ enter_slot() {  # $1=slot mode; rest -> agy args
         --setenv SHELL /bin/bash \
         --setenv PATH /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         --setenv TERM "${TERM:-xterm-256color}" \
+        --setenv TZ "$(<"$etc/timezone")" \
         --setenv http_proxy socks5://127.0.0.1:1080 \
         --setenv https_proxy socks5://127.0.0.1:1080 \
         --setenv all_proxy socks5://127.0.0.1:1080 \
@@ -346,6 +512,27 @@ enter_slot() {  # $1=slot mode; rest -> agy args
         --setenv no_proxy localhost,127.0.0.1,::1 \
         --chdir /home/agy \
         "${cmd[@]}"
+}
+
+ensure_slot_up() {  # $1=slot — repair netns/relays for an existing slot
+    local i=$1 meta up host port user pw alive
+    meta=$(slot_dir "$i")/meta.json
+    [[ -f $meta ]] || return 1
+    read -r up host port user pw <<EOF
+$(python3 -c 'import json,sys
+m=json.load(open(sys.argv[1]))
+u=m.get("upstream","").replace("socks5://","")
+h,p=u.rsplit(":",1)
+print(u, h, p, m.get("user",""), m.get("pass",""))' "$meta")
+EOF
+    make_identity "$i" ""
+    ensure_hw_profile "$i" ""
+    start_netns "$i" || return 1
+    if ! relays_alive "$i"; then
+        stop_relays "$i" 2>/dev/null || true
+        start_relays "$i" "$host" "$port" "$user" "$pw" || return 1
+    fi
+    return 0
 }
 
 cmd_setup() {  # name socks_host socks_port [user pass]
@@ -392,6 +579,7 @@ Then:  agybox.sh login $name
 EOF
         return 1
     }
+    ensure_slot_up "$i" || return 1
     ns=$(ns_name "$i")
     echo "agybox: logging in inside slot $i ($(guest_of $i)) — the OAuth request" >&2
     echo "        and the session will leave from this slot's proxy, not your host." >&2
@@ -420,7 +608,9 @@ cmd_run() {  # run <profile> [--shell] [agy args...]
     local cfg i
     # a slot created by `setup` carries its own upstream: no agy-switch needed
     i=$(slot_is_setup "$profile") || i=""
-    if [[ -z $i ]]; then
+    if [[ -n $i ]]; then
+        ensure_slot_up "$i" || return 1
+    else
         cfg=$(proxy_cfg_for_profile "$profile") || return 1
         read -r up_host up_port up_user up_pass <<< "$cfg"
         ensure_slot "$profile" "$up_host" "$up_port" "$up_user" "$up_pass" || return 1

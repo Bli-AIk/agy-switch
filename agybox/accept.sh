@@ -14,6 +14,13 @@ HERE=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd -P)
 [[ $EUID == 0 ]] || exec sudo "$0" "$@"
 
 TMP=$(mktemp -d /tmp/agybox-accept.XXXXXX)
+# isolate from real slots: the acceptance store must never touch /var/lib/agybox
+export AGYBOX_STORE=/var/lib/agybox-accept
+export AGYBOX_RUN=/run/agybox-accept
+# separate netns names + address range so acceptance can run while real slots
+# are up (netns names are host-global, unlike the store)
+export AGYBOX_NET_PREFIX=accbox
+export AGYBOX_NETBASE=198.18.253
 FIX_PIDS=()
 cleanup() {
     bash "$HERE/agybox.sh" teardown all >/dev/null 2>&1 || true
@@ -32,8 +39,8 @@ bad()  { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi }
 
 # --- fake agy-switch store: two profiles bound to two fake SOCKS proxies ---
-G0=198.18.252.1     # slot 0 gateway
-G1=198.18.252.5     # slot 1 gateway
+G0=$AGYBOX_NETBASE.1     # slot 0 gateway
+G1=$AGYBOX_NETBASE.5     # slot 1 gateway
 mkdir -p "$TMP/profiles"
 cat > "$TMP/proxy.json" <<EOF
 {"version":3,"active":null,
@@ -48,13 +55,13 @@ export AGYBOX_AGYSTORE="$TMP"
 
 # clean experimental state (agybox store holds only slot identities/pids)
 bash "$HERE/agybox.sh" teardown all >/dev/null 2>&1 || true
-rm -rf /var/lib/agybox /run/agybox
+rm -rf "$AGYBOX_STORE" "$AGYBOX_RUN"
 
 echo "== bringing up two slots via 'agybox.sh run' =="
 bash "$HERE/agybox.sh" run t_accA --version >/dev/null
 bash "$HERE/agybox.sh" run t_accB --version >/dev/null
 for s in 0 1; do
-    if [[ ! -e /run/netns/agybox$s ]]; then
+    if [[ ! -e /run/netns/accbox$s ]]; then
         echo "FATAL: slot $s did not come up — see /var/lib/agybox/logs/"
         bash "$HERE/agybox.sh" status >&2 || true
         exit 1
@@ -73,9 +80,9 @@ echo "== slot0 http egress (must traverse fakeA and return its body) =="
 # strip host proxy env (pam_env injects http_proxy from /etc/environment);
 # the slot's own redirect must be the ONLY path
 STRIP=(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY)
-A=$(ip netns exec agybox0 "${STRIP[@]}" curl -s --max-time 10 http://203.0.113.10/ || true)
+A=$(ip netns exec accbox0 "${STRIP[@]}" curl -s --max-time 10 http://203.0.113.10/ || true)
 check "slot0 body from fakeA"            '[[ "$A" == "agybox-A-body" ]]'
-B=$(ip netns exec agybox1 "${STRIP[@]}" curl -s --max-time 10 http://203.0.113.20/ || true)
+B=$(ip netns exec accbox1 "${STRIP[@]}" curl -s --max-time 10 http://203.0.113.20/ || true)
 check "slot1 body from fakeB"            '[[ "$B" == "agybox-B-body" ]]'
 
 echo "== each slot reached ONLY its own upstream =="
@@ -87,14 +94,14 @@ check "slot0 never touched fakeB"       '! grep -q "$G1:9050" "$TMP/fa.log"'
 check "slot1 never touched fakeA"       '! grep -q "$G0:9050" "$TMP/fb.log"'
 
 echo "== DNS forced through the slot SOCKS path (no local resolver) =="
-D=$(ip netns exec agybox0 "${STRIP[@]}" timeout 10 python3 -c \
+D=$(ip netns exec accbox0 "${STRIP[@]}" timeout 10 python3 -c \
     "import socket; print(socket.gethostbyname('agybox.test'))" 2>/dev/null || true)
 check "slot0 DNS answer via fakeA"       '[[ "$D" == "1.2.3.4" ]]'
 check "fakeA saw DNS CONNECT"            'grep -q "CONNECT 1.1.1.1:53" "$TMP/fa.log"'
 check "fakeB saw no DNS from slot0"      '! grep -q "CONNECT 1.1.1.1:53" "$TMP/fb.log"'
 
 echo "== SOCKS5 mode on :1080 (domain-preserving — the agy env-proxy path) =="
-S5=$(ip netns exec agybox0 "${STRIP[@]}" timeout 10 python3 - <<'PY'
+S5=$(ip netns exec accbox0 "${STRIP[@]}" timeout 10 python3 - <<'PY'
 import socket, struct, time
 def rx(s, n):
     d = b""
@@ -139,8 +146,23 @@ check "uids differ per slot (A=$UID_A B=$UID_B)" '[[ "$UID_A" == 32001 && "$UID_
 check "HOME isolated in slot"            '[[ "$HOM_A" == "/home/agy" ]]'
 check "agy runs inside sandbox"          '[[ "$AGYV_A" == *"1.5.21"* ]] || [[ "$AGYV_A" == agy* ]]'
 
+echo "== hardware profile masking (A+) =="
+hw() { bash "$HERE/agybox.sh" run "$1" --shell -c '
+  printf "%s|%s|%s|%s\n" "$(awk "/MemTotal/{print \$2}" /proc/meminfo)" \
+    "$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | xargs)" \
+    "$(grep -c ^processor /proc/cpuinfo)" "$(nproc)"' 2>/dev/null; }
+HW_A=$(hw t_accA); HW_B=$(hw t_accB)
+MEM_A=$(cut -d'|' -f1 <<<"$HW_A"); MEM_B=$(cut -d'|' -f1 <<<"$HW_B")
+CPU_A=$(cut -d'|' -f2 <<<"$HW_A"); CPU_B=$(cut -d'|' -f2 <<<"$HW_B")
+CNT_A=$(cut -d'|' -f3 <<<"$HW_A"); NPROC_A=$(cut -d'|' -f4 <<<"$HW_A")
+HOST_CPU=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | xargs)
+check "mem totals differ per slot"       '[[ -n "$MEM_A" && "$MEM_A" != "$MEM_B" ]]'
+check "cpu models differ per slot"       '[[ -n "$CPU_A" && "$CPU_A" != "$CPU_B" ]]'
+check "cpu models differ from host"      '[[ "$CPU_A" != "$HOST_CPU" && "$CPU_B" != "$HOST_CPU" ]]'
+check "nproc matches fake cpuinfo count" '[[ "$CNT_A" == "$NPROC_A" ]]'
+
 echo "== nft egress lock in place (fail-closed policy) =="
-R=$(ip netns exec agybox0 nft list chain inet agybox_out restrict)
+R=$(ip netns exec accbox0 nft list chain inet agybox_out restrict)
 check "restrict chain policy drop"       'grep -q "policy drop" <<<"$R"'
 check "only egress uid may bypass"       'grep -q "meta skuid" <<<"$R"'
 

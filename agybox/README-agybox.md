@@ -126,6 +126,35 @@ sudo bash accept.sh     # 离线，无真实出网，自建假 SOCKS5 fixture
 运行、nft fail-closed 生效。已在真实 Mihomo 上游下完成端到端冒烟
 （沙箱内 agy 正常出回复）。
 
+
+## 硬件画像伪装（A+，零内存成本）
+
+每个槽生成一套**自洽的假硬件指纹**，在 bwrap 里覆盖 `/proc/meminfo` 与
+`/proc/cpuinfo`，并用 `taskset` 把 CPU 亲和性限制成同一核数（否则 `nproc`
+读 affinity、cpuinfo 读文件，两者对不上反而成了新指纹）：
+
+| 信号 | 槽间 | 与宿主 |
+|---|---|---|
+| 内存总量 | 每槽不同 | 不同 |
+| CPU 型号 | 每槽不同（且永不等于宿主） | 不同 |
+| 核数 / affinity | 与假 cpuinfo 一致 | 可能不同 |
+| machine-id / hostname / UID / HOME | 每槽不同 | 不同 |
+
+开销：**0 MB**（只是几个 KB 的文本文件）。不改变 `uname -r`（内核版本）、
+TLS 指纹（JA3/JA4）——这两项只有换虚拟机/换二进制才能动。
+
+时区默认沿用宿主真实时区：时区与出口 IP 矛盾本身就是信号，可用
+`AGYBOX_TZ=Asia/Tokyo agybox.sh setup ...` 按号覆盖。
+
+## 运维细节
+
+- **槽自愈**：netns/veth/relay 被清理掉后，直接 `run` 会自动重建（按
+  `meta.json` 里记录的出口），不需要重新 setup。
+- **验收隔离**：`accept.sh` 使用独立 store（`/var/lib/agybox-accept`）、
+  独立 netns 前缀（`accbox`）和独立网段（198.18.253.0/24），可以在生产槽
+  运行中执行，不会碰真实槽。
+- relay 探活是**功能性**的（真连 1080/3128），不信任 pidfile。
+
 ## 已知边界（诚实声明）
 
 - 挡不住账号元数据关联（共用手机号/支付/恢复邮箱）、代理 IP 段质量、
