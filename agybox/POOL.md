@@ -19,8 +19,10 @@
 
 | 槽位 | 账号 | 出口 | 出口 IP | 说明 |
 |---|---|---|---|---|
-| `jp2` | 池账号（第二号） | 日本JP-HY2 | 16.208.74.57 | **默认用于自动化** |
-| `main` | 主账号 | silk | 37.123.192.216 | 计划移出池，见第 6 节 |
+| `jp2` | `yamamt659@gmail.com`（Google AI Pro） | 日本JP-HY2 | 16.208.74.57 | **唯一在池，自动化用它** |
+
+主账号已移出池（原 slot0 已删除，沙箱里的 token 副本一并清掉）。主账号只在
+主机上用，不参与池子调度。
 
 每个槽有独立的设备指纹（machine-id、hostname、UID、HOME、内存/CPU 画像），
 所以池内账号之间、以及池内与主账号之间，不会共享设备身份。
@@ -33,7 +35,20 @@ sudo /path/to/agybox/agybox.sh status
 
 ---
 
-## 3. 标准调用方式
+## 3. 人工进 agy（自己操作时）
+
+```bash
+cd /path/to/your/project        # 这个目录会被原样挂进沙箱
+sudo /home/aik/Projects/TempProjects/agy-switch/agybox/agybox.sh run jp2
+```
+
+- 进入的是槽内 agy（账号 `yamamt659@gmail.com`，出口 16.208.74.57）；
+- 当前目录按**原路径**挂载，agy 看到的文件与主机一致；
+- 槽的身份（machine-id / hostname / MAC / 内存与 CPU 画像）是持久的，
+  重建 netns 也不会变，不会因此被当成新设备；
+- 退出 agy 后槽留在后台，下次直接复用。
+
+## 4. 标准调用方式
 
 ```bash
 # 单次提问（首选）
@@ -54,7 +69,7 @@ sudo /path/to/agybox/agybox.sh run jp2
 
 ---
 
-## 4. 优先级与回退
+## 5. 优先级与回退
 
 1. **池内有额度** → 只用 `jp2`（或池内其它槽位），主机 `agy` 完全不动。
 2. **池内额度耗尽（429 / quota 提示）** → **停下来报告**，不要自动切回主机
@@ -67,7 +82,7 @@ sudo /path/to/agybox/agybox.sh run jp2
 
 ---
 
-## 5. 错误处理（照抄即可）
+## 6. 错误处理（照抄即可）
 
 | 现象 | 含义 | 该怎么做 |
 |---|---|---|
@@ -79,7 +94,7 @@ sudo /path/to/agybox/agybox.sh run jp2
 
 ---
 
-## 6. 安全红线（硬性）
+## 7. 安全红线（硬性）
 
 1. **不读、不打印、不复制** `profiles/` 与槽内 `antigravity-oauth-token`；
    凭据内容永远不进日志、不进提示词、不进命令行。
@@ -90,12 +105,12 @@ sudo /path/to/agybox/agybox.sh run jp2
 
 ---
 
-## 7. 主账号移出池（待执行）
+## 8. 主账号已移出池
 
 计划：删除 `main` 槽（slot 0），这样池里只剩专用账号，且主机上那份主账号
 token 的沙箱副本也一并消失。
 
-执行后：
+已执行：
 
 ```bash
 sudo agybox.sh teardown main
@@ -103,3 +118,18 @@ sudo rm -rf /var/lib/agybox/slots/slot0
 ```
 
 主账号继续在主机上正常使用（`agy` / `agy-switch use <主账号>`），与池完全隔离。
+
+## 9. 踩过的坑（省得再花时间）
+
+1. **「Authentication successful」不等于账号可用**——那只是应用授权页。
+   agy 真正会卡的是 `403 PERMISSION_DENIED: Verify your account to continue.`
+2. **账号验证必须让 CLI 进程活着**。验证在手机/浏览器确认后，需要**发起流程
+   的那个 CLI 进程**重新检查一次才生效；进程退出后验证结果无人接收，就会
+   出现「验了 N 次还是 403」。
+3. **验证要落到对的账号**：浏览器如果是主账号登录态，验证会记到主账号头上。
+   用无痕窗口只登池账号。
+4. **MAC 必须固定**：早期每次重建 netns 都换 MAC，Google 会当成新设备反复
+   要验证。现在 MAC 按槽持久化（`slots/slotN/etc/mac`）。
+5. **出口 IP 变了也会触发复核**：改代理后第一次调用可能要求重新验证，属正常。
+6. 备用美区出口：`/var/lib/agybox-node/us.yaml`（监听 7913，节点
+   `美国LA-优化-GPT`），需要时手动起实例；默认不用。

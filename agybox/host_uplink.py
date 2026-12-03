@@ -86,7 +86,17 @@ def socks5_connect(dst_host, dst_port, timeout=12):
         if head[1] != 0:
             raise OSError(f"upstream SOCKS5 CONNECT failed: code {head[1]}")
         atyp = head[3]
-        recv_exact(s, 6 if atyp == 1 else (18 if atyp == 4 else 1))  # stub tail
+        # consume the BOUND ADDRESS exactly: leaving bytes behind would splice
+        # proxy reply remnants into the TLS stream and break the handshake
+        if atyp == 1:
+            recv_exact(s, 4 + 2)
+        elif atyp == 4:
+            recv_exact(s, 16 + 2)
+        elif atyp == 3:
+            ln = recv_exact(s, 1)[0]
+            recv_exact(s, ln + 2)
+        else:
+            raise OSError("upstream SOCKS5 reply: unknown address type")
         s.settimeout(None)
         return s
     except Exception:

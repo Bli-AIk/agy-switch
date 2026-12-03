@@ -122,6 +122,11 @@ make_identity() {  # $1=slot $2=name — created ONCE, kept stable
     d=$(slot_dir $1); etc=$d/etc
     mkdir -p "$etc" "$d/home"
     if [[ -f $etc/machine-id ]]; then     # stable identity: never regenerate
+        if [[ ! -f $etc/mac ]]; then
+            printf '02:%02x:%02x:%02x:%02x:%02x\n' \
+                $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256)) \
+                $((RANDOM % 256)) $((RANDOM % 256)) > "$etc/mac"
+        fi
         chown -R "$(agy_uid $1):$(agy_uid $1)" "$d/home" 2>/dev/null || true
         return 0
     fi
@@ -136,6 +141,16 @@ make_identity() {  # $1=slot $2=name — created ONCE, kept stable
     printf 'agy:x:%s:%s:agy:/home/agy:/bin/bash\n' "$uid" "$uid" > "$etc/passwd"
     printf 'agy:x:%s:\n' "$uid"                                > "$etc/group"
     printf 'passwd: files\ngroup: files\nhosts: files dns\n'   > "$etc/nsswitch.conf"
+    # stable per-slot MAC: a fresh veth MAC on every restart looks like a NEW
+    # device to upstream risk engines and forces re-verification
+    if [[ ! -f $etc/mac ]]; then
+        printf '02:%02x:%02x:%02x:%02x:%02x\n' \
+            $((0x$(head -c1 /dev/urandom | od -An -tx1 | tr -d ' '))) \
+            $((0x$(head -c1 /dev/urandom | od -An -tx1 | tr -d ' '))) \
+            $((0x$(head -c1 /dev/urandom | od -An -tx1 | tr -d ' '))) \
+            $((0x$(head -c1 /dev/urandom | od -An -tx1 | tr -d ' '))) \
+            $((0x$(head -c1 /dev/urandom | od -An -tx1 | tr -d ' '))) > "$etc/mac"
+    fi
     mkdir -p "$d/home/.gemini/antigravity-cli" "$d/home/.config"
     chown -R "$uid:$uid" "$d/home"
     chmod 700 "$d/home"
@@ -278,6 +293,9 @@ start_netns() {  # $1=slot (idempotent)
     ip netns add "$ns"
     ip link add "$(host_link $i)" type veth peer name "$(peer_link $i)" netns "$ns"
     ip -n "$ns" link set lo up
+    local mac
+    mac=$(cat "$(slot_dir $i)/etc/mac" 2>/dev/null || true)
+    [[ -n $mac ]] && ip -n "$ns" link set dev "$(peer_link $i)" address "$mac" 2>/dev/null || true
     ip -n "$ns" address add "$guest/30" dev "$(peer_link $i)"
     ip -n "$ns" link set "$(peer_link $i)" up
     ip -n "$ns" route add default via "$gw" dev "$(peer_link $i)" onlink
@@ -467,17 +485,42 @@ enter_slot() {  # $1=slot mode; rest -> agy args
     ensure_hw_profile "$i" ""      # idempotent: older slots get one on demand
     hn=$(<"$etc/hostname")
     local -a cmd=(agy "$@")
-    [[ $mode == shell ]] && cmd=(bash -li "$@")
+    [[ $mode == shell ]] && cmd=(bash -i "$@")
+    # Mount the caller's project at its ORIGINAL absolute path so `agy -p` sees
+    # the same files it would on the host. Never bind $HOME or / (too broad).
+    local wd="${AGYBOX_WORKDIR:-$PWD}"
+    local -a workargs=(--chdir /home/agy)
+    local -a pathargs=()
+    if [[ -d $wd && $wd != / && $wd != "$HOME" && $wd != /root* \
+          && $wd != /var/lib/agybox* && $wd != /etc* && $wd != /usr* && $wd != /boot* ]]; then
+        # recreate the ancestors with world-traversable perms: bwrap creates
+        # missing parents as root 0700 and the dropped uid then cannot enter
+        local anc=$wd
+        local -a anc_list=()
+        while [[ $anc != / && $anc != . ]]; do
+            anc=$(dirname "$anc")
+            anc_list=("$anc" "${anc_list[@]}")
+        done
+        local a
+        for a in "${anc_list[@]}"; do
+            pathargs+=(--perms 0755 --dir "$a")
+        done
+        workargs=(--bind "$wd" "$wd" --chdir "$wd")
+    elif [[ -d $wd && $wd != / ]]; then
+        echo "agybox: '$wd' is too broad to bind (home/system path); running in /home/agy" >&2
+    fi
     # keep sched affinity consistent with the fake cpuinfo: nproc reads the
     # affinity mask, /proc/cpuinfo is ours — a mismatch is a signal by itself.
     local cores
     cores=$(grep -c '^processor' "$etc/cpuinfo")
+    # bwrap runs as root so it can bind a source under the user's 0700 home;
+    # the uid drop happens INSIDE the sandbox, right before agy.
     exec ip netns exec "$ns" taskset -c "0-$((cores - 1))" \
-        setpriv --reuid="$uid" --regid="$uid" --clear-groups \
         bwrap \
         --ro-bind /usr /usr \
         --symlink usr/lib /lib --symlink usr/bin /bin \
         --symlink usr/lib64 /lib64 --symlink usr/sbin /sbin \
+        --perms 0755 --dir /etc \
         --ro-bind /etc/ssl /etc/ssl \
         --ro-bind-try /etc/ca-certificates /etc/ca-certificates \
         --ro-bind-try /etc/pki /etc/pki \
@@ -493,6 +536,7 @@ enter_slot() {  # $1=slot mode; rest -> agy args
         --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp --dir /run \
         --ro-bind "$etc/meminfo" /proc/meminfo \
         --ro-bind "$etc/cpuinfo" /proc/cpuinfo \
+        --perms 0755 --dir /home \
         --bind "$d/home" /home/agy \
         --unshare-pid --unshare-ipc --unshare-uts --die-with-parent \
         --clearenv \
@@ -510,7 +554,9 @@ enter_slot() {  # $1=slot mode; rest -> agy args
         --setenv ALL_PROXY socks5://127.0.0.1:1080 \
         --setenv NO_PROXY localhost,127.0.0.1,::1 \
         --setenv no_proxy localhost,127.0.0.1,::1 \
-        --chdir /home/agy \
+        "${pathargs[@]}" \
+        "${workargs[@]}" \
+        /usr/bin/setpriv --reuid="$uid" --regid="$uid" --clear-groups \
         "${cmd[@]}"
 }
 
