@@ -588,18 +588,29 @@ EOF
     enter_slot "$i" agy "$@"
 }
 
-cmd_browser() {  # browser <name> [url] — GUI browser routed through the slot
-    local name=$1 url=${2:-} i ns uid d
+cmd_browser() {  # browser <name> [url] [--launch]
+    # SAFETY: this command never touches the user's real Chrome profile, and by
+    # default it does NOT launch anything either — it prints the exact command
+    # so the human runs it themselves. Launching a browser that will handle a
+    # Google login is a decision the human makes, not the tool.
+    local name=$1 url=${2:-} launch=0 i ns uid d
+    [[ ${3:-} == --launch ]] && launch=1
     i=$(slot_is_setup "$name") || { echo "agybox: no slot for '$name'" >&2; return 1; }
     ns=$(ns_name "$i"); uid=$(agy_uid "$i"); d="$(slot_dir "$i")/home/.browser"
+    local -a cmd=(ip netns exec "$ns" setpriv --reuid="$uid" --regid="$uid" --clear-groups
+                  env HOME="$(slot_dir "$i")/home" DISPLAY="${DISPLAY:-}"
+                  google-chrome-stable --user-data-dir="$d" --no-first-run
+                  --no-default-browser-check --new-window "$url")
+    if (( ! launch )); then
+        echo "# 在你自己终端里执行（会弹出一个全新的、只属于这个槽的 Chrome）：" >&2
+        printf 'sudo'; printf ' %q' "${cmd[@]}"; printf '\n'
+        echo "# 注意：这是槽内独立 profile，不含你日常 Chrome 的任何登录态；" >&2
+        echo "#       但登录后该 profile 目录 root 可读，OAuth 完成可整目录删除。" >&2
+        return 0
+    fi
     command -v google-chrome-stable >/dev/null || { echo "agybox: chrome not found" >&2; return 1; }
     mkdir -p "$d"; chown -R "$uid:$uid" "$d"
-    # Same netns => same egress IP as agy, and localhost:PORT callback reaches
-    # the agy login listener. GUI sockets stay on the host, only net is swapped.
-    exec ip netns exec "$ns" setpriv --reuid="$uid" --regid="$uid" --clear-groups \
-        env HOME="$(slot_dir "$i")/home" DISPLAY="${DISPLAY:-}" \
-        google-chrome-stable --user-data-dir="$d" --no-first-run \
-        --no-default-browser-check --new-window "$url"
+    exec "${cmd[@]}"
 }
 
 cmd_run() {  # run <profile> [--shell] [agy args...]

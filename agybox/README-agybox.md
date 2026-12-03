@@ -57,7 +57,7 @@ agybox.sh setup <账号> <socks5_host> <socks5_port> [user] [pass]
 agybox.sh login <账号>
 
 # 3) 把 agy 打印的授权链接交给「同一个槽里的浏览器」打开
-agybox.sh browser <账号> 'https://accounts.google.com/...'
+agybox.sh browser <账号> 'https://accounts.google.com/...'   # 只打印命令，你自己执行
 #    同一 netns 的浏览器 = 同一出口 IP，且回调 localhost:PORT 天然可达；
 #    如果回调没接住，agy 会提示 "Paste the authorization code below:"，
 #    把浏览器地址栏里的 code 粘回去即可。
