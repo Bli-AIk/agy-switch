@@ -28,6 +28,7 @@ import getpass
 import hmac
 import json
 import os
+from contextlib import contextmanager
 import re
 import secrets
 import select
@@ -659,20 +660,6 @@ def get_current():
     return name if valid_name(name) and os.path.isfile(profile_path(name)) else None
 
 
-def set_current(name):
-    os.makedirs(STORE, exist_ok=True)
-    with open(CURRENT, "w") as f:
-        f.write(name)
-
-
-def clear_current(name):
-    if get_current() == name:
-        try:
-            os.remove(CURRENT)
-        except OSError:
-            pass
-
-
 def active_profile_name():
     """The account agy-switch last switched to. Falls back to matching the live
     token (first run, or a login made outside agy-switch). Prefer the record over
@@ -704,8 +691,8 @@ def live_was_clobbered():
     return refresh_token_of(live) != refresh_token_of(prof)
 
 
-def mark_active(name):
-    set_current(name)
+def mark_active(name, activate_credentials=None):
+    sync_proxy(profile=name, activate_credentials=activate_credentials)
 
     def _mark(meta):
         entry = meta.get(name, {})
@@ -717,16 +704,19 @@ def mark_active(name):
 def running_agy_procs():
     """How many agy processes are alive. They hold the old login in memory and
     rewrite the shared token file when their access token refreshes."""
-    try:
-        out = subprocess.run(["pgrep", "-f", r"(^|/)agy( |$)|agy[.]real"],
-                             capture_output=True, text=True).stdout
-        return sum(1 for ln in out.splitlines() if ln.strip())
-    except Exception:
-        return 0
+    out = subprocess.run(["pgrep", "-f", r"(^|/)agy( |$)|(^|/)agy[.]real( |$)"],
+                         capture_output=True, text=True)
+    if out.returncode not in (0, 1):
+        raise ProxyError("cannot check for running agy sessions")
+    return len(out.stdout.splitlines())
 
 
 def warn_running_agy():
-    n = running_agy_procs()
+    try:
+        n = running_agy_procs()
+    except (OSError, ProxyError) as e:
+        print(f"agy-switch: {e}", file=sys.stderr)
+        return
     if n:
         print(f"{YELLOW}note:{RESET} {n} agy session(s) still running with the previous account — "
               "they keep it until restarted.\n  (their hourly token refresh may briefly overwrite "
@@ -777,20 +767,31 @@ def adopt_live_if_orphan():
 
 def switch_to(name):
     src = profile_path(name)
-    if not os.path.isfile(src):
+    require_profile(name)
+
+    def activate_credentials():
+        # The existing credential workflow runs only after the exit is ready.
+        if not valid_token_file(load_json(src)):
+            die(f"profile '{name}' is corrupt or not an agy token file — refusing to switch")
+        env = {key: os.environ.get(key) for key in PROXY_VARS + ("NO_PROXY", "no_proxy")}
+        apply_proxy_to_self()
+        try:
+            ensure_fresh_token(src)
+        except Exception:
+            pass  # offline: the stored refresh token is what matters
+        finally:
+            restore_proxy_env(env)
+        lp, live, style = live_cred()
+        if live:
+            write_json_atomic(profile_path("_last"), live)
+        write_live(load_json(src), lp, style)
+
+    mark_active(name, activate_credentials)
+
+
+def require_profile(name):
+    if not valid_name(name) or not os.path.isfile(profile_path(name)):
         die(f"no profile '{name}' — profiles: {', '.join(list_profiles()) or '(none)'}")
-    if not valid_token_file(load_json(src)):
-        die(f"profile '{name}' is corrupt or not an agy token file — refusing to switch")
-    try:
-        ensure_fresh_token(src)  # hand agy a fresh access token when possible
-    except Exception:
-        pass  # offline etc. — the stored refresh token is what matters
-    # never lose an unsaved login: auto-backup the live token first
-    lp, live, style = live_cred()
-    if live:
-        write_json_atomic(profile_path("_last"), live)
-    write_live(load_json(src), lp, style)
-    mark_active(name)
 
 
 # ---------------------------------------------------------------- commands
@@ -798,12 +799,22 @@ def switch_to(name):
 def cmd_rename(old, new):
     if not valid_name(new):
         die("invalid profile name (letters, digits, . _ - only)")
+    require_profile(old)
     src = profile_path(old)
-    if not os.path.isfile(src):
-        die(f"no profile '{old}'")
     if os.path.exists(profile_path(new)):
         die(f"profile '{new}' already exists")
-    os.rename(src, profile_path(new))
+    with proxy_lock():
+        db = load_proxy_db()
+        current = get_current()
+        if old in db["bindings"]:
+            db["bindings"][new] = db["bindings"].pop(old)
+        os.rename(src, profile_path(new))
+        try:
+            sync_proxy(db, profile=new if current == old else None,
+                       previous_profile=current or "", locked=True)
+        except (OSError, ValueError, TypeError, SystemExit):
+            os.rename(profile_path(new), src)
+            raise
 
     def _rename(meta):
         if old in meta:
@@ -850,6 +861,11 @@ def cmd_logout(name, revoke):
         except Exception as e:
             die(f"revoke failed ({e}) — the grant is still valid, nothing was deleted")
         print(f"grant revoked at Google for {email}")
+    with proxy_lock():
+        db = load_proxy_db()
+        db["bindings"].pop(name, None)
+        sync_proxy(db, profile="" if get_current() == name else None, locked=True)
+        os.remove(profile_path(name))
     was_live = False
     if use_keychain():
         nested, _s = kc_read_cred()
@@ -863,16 +879,14 @@ def cmd_logout(name, revoke):
         if nested and refresh_token_of(nested) == refresh_token_of(tok):
             os.remove(path)
             was_live = True
-    os.remove(profile_path(name))
     update_meta(lambda meta: meta.pop(name, None))
-    clear_current(name)
     print(f"logged out '{name}' ({email})", end="")
     print(", was the live login — next agy run will ask for browser login" if was_live else "")
     if not revoke:
         print("the grant is still valid at Google — re-run with --revoke to kill it for real")
 
 
-def cmd_login():
+def cmd_login(original_proxy_env=None):
     """Add an account without losing the current one: stash the live token,
     run agy so it does its browser OAuth, snapshot whatever it writes."""
     net, cc = net_ok()
@@ -949,7 +963,13 @@ def cmd_login():
     # every agy start — exactly what this login just stashed away. Stand down.
     os.environ["AGY_SWITCH_NO_REASSERT"] = "1"
     try:
-        subprocess.call([AGY_BIN])
+        env = os.environ.copy()
+        for key, value in (original_proxy_env or {}).items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+        subprocess.call([AGY_BIN], env=env)
     except KeyboardInterrupt:
         pass
     finally:
@@ -963,6 +983,17 @@ def cmd_login():
         if nested:
             write_json_atomic(pending, nested)
 
+    def mark_login(name):
+        try:
+            mark_active(name)
+        except (OSError, ValueError, TypeError, SystemExit):
+            st = load_json(stash) or {}
+            if st.get("token"):
+                write_live(st["token"], st["path"], st["style"])
+            for x in st.get("extra", []):
+                write_live(x["token"], x["path"], x["style"])
+            raise
+
     if os.path.isfile(pending):
         tok = load_json(pending)
         email = decode_email(tok)
@@ -971,7 +1002,7 @@ def cmd_login():
             if refresh_token_of(load_json(profile_path(name)) or {}) == refresh_token_of(tok):
                 shutil.copyfile(pending, profile_path(name))
                 os.chmod(profile_path(name), 0o600)
-                mark_active(name)
+                mark_login(name)
                 print(f"profile '{name}' updated ({email}) — it is the live login now")
                 break
         else:
@@ -989,7 +1020,7 @@ def cmd_login():
                 i += 1
             shutil.copyfile(pending, profile_path(name))
             os.chmod(profile_path(name), 0o600)
-            mark_active(name)
+            mark_login(name)
             print(f"saved new profile '{name}' ({email}) — it is the live login now")
         os.remove(pending)
         if os.path.exists(stash):
@@ -1059,7 +1090,7 @@ def account_data(name, q=None):
     return email, q.get("tier", "?"), q, last
 
 
-def account_block(name, active, q, last, email, cursor=False):
+def account_block(name, active, q, last, email, cursor=False, binding=None):
     """Three display lines for one account."""
     is_active = name == active
     dot = f"{GREEN}●{RESET}" if is_active else f"{GRAY}○{RESET}"
@@ -1072,6 +1103,8 @@ def account_block(name, active, q, last, email, cursor=False):
     header = (f" {'❯' if cursor else ' '} {dot} {shown_name} {DIM}·{RESET} {shown_mail} "
               f"{DIM}·{RESET} {CYAN}{q.get('tier', '?')}{RESET} "
               f"{DIM}· active {last}{RESET}")
+    if binding is not None:
+        header += f" {DIM}· proxy {binding}{RESET}"
     lines = [
         header,
         f"      {DIM}Gemini{RESET}   5h {bucket_cell(q, 'gemini_5h', RESET_W)}"
@@ -1091,9 +1124,10 @@ def cmd_ls():
         print("no accounts yet — run: agy-switch login")
         return
     active = active_profile_name()
+    bindings = load_proxy_db()["bindings"]
     for n in names:
         email, _tier, q, last = account_data(n)
-        for line in account_block(n, active, q, last, email):
+        for line in account_block(n, active, q, last, email, binding=bindings.get(n)):
             print(line)
         print()
     if "_last" in list_profiles():
@@ -1161,6 +1195,7 @@ def tui(action="switch"):
         die("no accounts yet — run: agy-switch login")
 
     active = active_profile_name()
+    bindings = load_proxy_db()["bindings"]
     state = {
         "sel": names.index(active) if active in names else 0,  # cursor on current account
         "quota": {n: cached_quota(load_meta().get(n, {})) for n in names},
@@ -1212,7 +1247,8 @@ def tui(action="switch"):
         for idx, n in enumerate(names):
             email, last = static[n]
             q = quotas.get(n) or {}
-            lines = account_block(n, active, q, last, email, cursor=(idx == sel))
+            lines = account_block(n, active, q, last, email, cursor=(idx == sel),
+                                  binding=bindings.get(n))
             if idx == sel:
                 # reverse-video the header, keeping inner colors alive
                 lines[0] = REV + lines[0].replace(RESET, RESET + REV) + RESET
@@ -1274,6 +1310,7 @@ SHIM_TEMPLATE = r"""#!/bin/bash
 # @MARKER@ — managed by `agy-switch proxy`; the real binary is @REAL@
 REAL=@REAL@
 ENV="$HOME/.local/share/agy-switch/proxy.env"
+@SYNC@ || exit 1
 USE=0
 AGY_SET=""
 if [ -f "$ENV" ]; then
@@ -1492,6 +1529,18 @@ def resolve_proxy(db, profile=None):
         if name not in proxies:
             raise ProxyError(f"profile '{profile}' is bound to missing proxy '{name}'")
         cfg = proxies[name]
+        protocol = cfg.get("protocol", "http")
+        try:
+            valid = (protocol in ("http", "https", "socks5", "socks5h")
+                     and isinstance(cfg.get("host"), str) and bool(cfg["host"])
+                     and 1 <= int(cfg["port"]) <= 65535
+                     and all(isinstance(cfg.get(k, ""), str) for k in ("username", "password"))
+                     and (cfg.get("expires_at") is None
+                          or isinstance(cfg["expires_at"], (int, float))))
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise ProxyError(f"profile '{profile}' has invalid proxy '{name}'")
     else:
         name = db.get("active")
         cfg = proxies.get(name)
@@ -1540,7 +1589,7 @@ def write_proxy_env(db=None):
             '      AGY_PROXY_URL=$_AGY_B',
             "    else",
             '      echo "agy-switch: local proxy bridge failed to start (see'
-            ' ~/.local/share/agy-switch/bridge.log) —" >&2',
+            ' ~/.local/share/agy-switch/bridge.log)" >&2',
             *(['      return 1'] if bound else []),
             '      echo "  exporting the SOCKS URL directly; tools without socks5h'
             ' support (gh, npm, ...) may fail" >&2',
@@ -1595,16 +1644,26 @@ def install_shim(cfg):
     tmp = f"{shim}.tmp.{os.getpid()}"
     with open(tmp, "w") as f:
         f.write(SHIM_TEMPLATE.replace("@MARKER@", SHIM_MARKER)
-                             .replace("@REAL@", shlex.quote(real)))
+                             .replace("@REAL@", shlex.quote(real))
+                             .replace("@SYNC@", f"{shlex.quote(sys.executable)} "
+                                      f"{shlex.quote(SCRIPT_PATH)} proxy-env"))
     os.chmod(tmp, 0o755)
     os.replace(tmp, shim)
     cfg["shim_path"], cfg["real_path"] = shim, real
     return cfg
 
 
+def restore_proxy_env(env):
+    for key, value in env.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
 def apply_proxy_to_self():
     """Route this tool's own Google calls (quota, refresh, revoke) too."""
-    name, cfg, state = active_proxy()
+    name, cfg, state = resolve_proxy(load_proxy_db())
     if state != "on":
         return  # off or expired — stay direct so the tool itself keeps working
     url = proxy_url(cfg)
@@ -1629,9 +1688,8 @@ def apply_proxy_to_self():
 #   other local users must not ride this user's proxy
 # - port and token persist in bridge.json, so a restarted bridge answers at the
 #   very URL long-running agy sessions already carry in their environment
-# - re-reads proxy.json when it changes: switching between SOCKS proxies takes
-#   effect without restarting agy; switching to a non-SOCKS proxy (or off)
-#   keeps the last SOCKS upstream for the sessions that still point here
+# - resolves the upstream again when proxy.json or the current profile changes.
+#   Profile changes that alter the exit replace or stop the bridge.
 # - exits after BRIDGE_IDLE seconds without connections while no agy runs; the
 #   next agy start brings it back (`bridge ensure`, called from proxy.env)
 # - the upstream credentials stay in proxy.json — child processes only ever
@@ -1986,50 +2044,159 @@ def bridge_run():
 
 
 def _pid_is_bridge(pid):
-    try:
-        cmd = subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))],
-                             capture_output=True, text=True).stdout
-    except Exception:
+    cmd = subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))],
+                         capture_output=True, text=True).stdout.strip()
+    return cmd in {f"{exe} {SCRIPT_PATH} bridge run"
+                   for exe in (sys.executable, os.path.realpath(sys.executable))}
+
+
+@contextmanager
+def proxy_lock():
+    import fcntl
+    os.makedirs(STORE, exist_ok=True)
+    with open(BRIDGE_LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def bridge_stop():
+    st = bridge_state()
+    pid = st.get("pid")
+    if not pid or not _pid_is_bridge(pid):
+        if bridge_ping(st):
+            raise ProxyError("cannot verify the running bridge process")
         return False
-    return "agy-switch" in cmd and "bridge run" in cmd
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    deadline = time.monotonic() + 5
+    while _pid_is_bridge(pid):
+        if time.monotonic() >= deadline:
+            raise ProxyError("timed out waiting for the previous bridge to exit")
+        time.sleep(0.05)
+    return True
 
 
 def bridge_ensure(timeout=5):
-    """Start the bridge unless it already answers; return its URL or None."""
-    import fcntl
-    if not is_socks(active_proxy()[1]):
+    with proxy_lock():
+        return _bridge_ensure(timeout)
+
+
+def _bridge_ensure(timeout=5):
+    _, cfg, state = resolve_proxy(load_proxy_db())
+    if state != "on" or not is_socks(cfg):
         return None
-    os.makedirs(STORE, exist_ok=True)
-    with open(BRIDGE_LOCK, "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)  # concurrent agy starts spawn one bridge
-        st = bridge_state()
-        if bridge_ping(st):
-            return bridge_url(st)
-        if st.get("pid") and _pid_is_bridge(st["pid"]):
-            try:  # alive but not answering — replace it
-                os.kill(int(st["pid"]), signal.SIGTERM)
-                time.sleep(0.2)
-            except OSError:
-                pass
-        env = {k: v for k, v in os.environ.items()
-               if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
-        try:
-            big = os.path.getsize(BRIDGE_LOG) > 1024 * 1024
-        except OSError:
-            big = False
-        with open(BRIDGE_LOG, "w" if big else "a") as log:
-            p = subprocess.Popen([sys.executable, SCRIPT_PATH, "bridge", "run"],
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                 cwd="/", env=env, close_fds=True, start_new_session=True)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+    st = bridge_state()
+    if bridge_ping(st):
+        return bridge_url(st)
+    bridge_stop()
+    env = {k: v for k, v in os.environ.items() if k.lower() not in
+           ("http_proxy", "https_proxy", "all_proxy")}
+    try:
+        big = os.path.getsize(BRIDGE_LOG) > 1024 * 1024
+    except OSError:
+        big = False
+    with open(BRIDGE_LOG, "w" if big else "a") as log:
+        p = subprocess.Popen([sys.executable, SCRIPT_PATH, "bridge", "run"],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                             cwd="/", env=env, close_fds=True, start_new_session=True)
+    deadline = time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline and p.poll() is None:
             st = bridge_state()
-            if bridge_ping(st, timeout=0.5):
+            if st.get("pid") == p.pid and bridge_ping(st, timeout=0.5):
                 return bridge_url(st)
-            if p.poll() not in (None, 0):
-                return None
             time.sleep(0.05)
+    except BaseException:
+        if p.poll() is None:
+            p.terminate()
+            p.wait()
+        raise
+    if p.poll() is None:
+        p.terminate()
+        p.wait()
     return None
+
+
+def effective_exit(resolved):
+    _, cfg, state = resolved
+    if state == "expired_block":
+        return ("blocked",)
+    if state != "on":
+        return ("direct",)
+    return ("socks5" if is_socks(cfg) else cfg.get("protocol", "http").lower(),
+            cfg["host"], int(cfg["port"]), cfg.get("username") or "", cfg.get("password") or "")
+
+
+def read_optional(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def replace_optional(path, data):
+    if data is None:
+        if os.path.lexists(path):
+            os.unlink(path)
+        return
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def sync_proxy(db=None, profile=None, previous_profile=None, locked=False,
+               activate_credentials=None):
+    """Publish exit changes together and restore the previous exit on failure."""
+    if not locked:
+        with proxy_lock():
+            return sync_proxy(db, profile, previous_profile, True, activate_credentials)
+    old_db = load_proxy_db()
+    previous_profile = get_current() if previous_profile is None else previous_profile
+    target = previous_profile if profile is None else profile
+    new = resolve_proxy(db if db is not None else old_db, target or "")
+    try:
+        old = resolve_proxy(old_db, previous_profile or "")
+    except ProxyError:
+        if db is None:
+            raise
+        old = (None, None, "off")  # allow a config command to repair a dangling binding
+    changed = effective_exit(old) != effective_exit(new)
+    if changed and running_agy_procs():
+        raise ProxyError(f"agy session(s) still running — cannot change exit for profile "
+                         f"'{target or previous_profile or '(none)'}'; close agy and try again")
+    paths = [PROXY_ENV]
+    if db is not None:
+        paths.append(PROXY_FILE)
+    if profile is not None:
+        paths.append(CURRENT)
+    before = {path: read_optional(path) for path in paths}
+    bridge_was_running = changed and bool(bridge_ping(bridge_state()))
+    stopped = False
+    try:
+        if changed:
+            stopped = bridge_stop()
+        if db is not None:
+            save_proxy_db(db)
+        if profile is not None:
+            replace_optional(CURRENT, profile.encode() if profile else None)
+        write_proxy_env(db)
+        if changed and new[2] == "on" and is_socks(new[1]) and not _bridge_ensure():
+            raise ProxyError("local proxy bridge failed to start (see bridge.log)")
+        if activate_credentials is not None:
+            activate_credentials()
+    except BaseException:
+        for path, data in before.items():
+            if read_optional(path) != data:
+                replace_optional(path, data)
+        if changed and (stopped or not bridge_was_running):
+            bridge_stop()
+            if bridge_was_running and not _bridge_ensure():
+                raise ProxyError("exit restored but the previous bridge failed to restart (see bridge.log)")
+        raise
 
 
 def bridge_status_line():
@@ -2048,14 +2215,14 @@ def cmd_bridge(args):
         # token only, never an OAuth token or the upstream credentials
         url = bridge_ensure()
         if not url:
-            sys.exit(1)
+            die("local proxy bridge unavailable (see bridge.log)")
         print(url)
     elif action == "status":
         print(f"bridge: {bridge_status_line()}")
     elif action == "stop":
-        st = bridge_state()
-        if bridge_ping(st) and st.get("pid"):
-            os.kill(int(st["pid"]), signal.SIGTERM)
+        with proxy_lock():
+            stopped = bridge_stop()
+        if stopped:
             print("bridge stopped — running agy sessions lose the proxy until the next agy start")
         else:
             print("bridge: not running")
@@ -2404,12 +2571,11 @@ def proxy_wizard(db, cfg=None):
     if db2 is None:
         die("agy not found on PATH — is it installed?")
     db = db2
-    write_proxy_env(db)
-    save_proxy_db(db)
+    sync_proxy(db)
 
     print(f"\n {GREEN}✓{RESET} proxy '{name}' {'replaced' if replaced else 'saved'} and ENABLED")
     print(f"   shim: {db['shim_path']} (real binary: {db['real_path']})")
-    print("   every `agy` run now goes through this proxy automatically")
+    print("   used as the global fallback for profiles without a binding")
     if tcp_test(cfg["host"], cfg["port"]):
         line = f" {GREEN}✓{RESET} tcp {cfg['host']}:{cfg['port']} reachable"
         if cfg["protocol"] in ("http", "https"):
@@ -2435,6 +2601,9 @@ def expiry_text(cfg):
 
 def proxy_status(db):
     proxies = db.get("proxies", {})
+    name, _, state = resolve_proxy(db)
+    print(f"effective proxy: {name or 'direct'} ({state})")
+    print(f"global fallback: {db.get('active') or 'direct'}")
     if not proxies:
         print("no proxy configured — run: agy-switch proxy")
         return
@@ -2485,8 +2654,7 @@ def enable_proxy(db, name=None):
     if db2 is None:
         die("agy not found on PATH — is it installed?")
     db = db2
-    write_proxy_env(db)
-    save_proxy_db(db)
+    sync_proxy(db)
     cfg = proxies[name]
     warn = "" if proxy_state(cfg) == "on" else f" {YELLOW}(expired!){RESET}"
     print(f"proxy on ({name}: {proxy_url(cfg, mask=True)}){warn}")
@@ -2506,13 +2674,55 @@ def cmd_proxy(args):
         enable_proxy(db, args[1] if len(args) > 1 else None)
     elif action == "off":
         db["active"] = None
-        write_proxy_env(db)
-        save_proxy_db(db)
-        print("proxy off — agy now runs direct")
+        sync_proxy(db)
+        print("global proxy fallback disabled")
+    elif action == "bindings" and len(args) == 1:
+        for profile, proxy in sorted(db["bindings"].items()):
+            print(f"{profile} -> {proxy}")
+    elif action in ("bind", "unbind") and len(args) == (3 if action == "bind" else 2):
+        profile = args[1]
+        require_profile(profile)
+        if action == "bind":
+            name = args[2]
+            if name not in db["proxies"]:
+                die(f"no proxy '{name}'")
+            db["bindings"][profile] = name
+            if install_shim(db) is None:
+                die("agy not found on PATH — is it installed?")
+            sync_proxy(db)
+            print(f"bound profile '{profile}' to proxy '{name}'")
+        else:
+            db["bindings"].pop(profile, None)
+            sync_proxy(db)
+            print(f"removed proxy binding for profile '{profile}'")
+    elif action == "delete" and len(args) == 2:
+        delete_proxy(db, args[1])
+        print(f"deleted proxy '{args[1]}'")
     elif action == "status":
         proxy_status(db)
     else:
-        die("usage: agy-switch proxy [on [name]|off|status|add]  (no argument: manager)")
+        die("usage: agy-switch proxy [on [name]|off|status|add|bind|unbind|bindings|delete]")
+
+
+def bound_profiles(db, name):
+    return sorted(profile for profile, proxy in db["bindings"].items() if proxy == name)
+
+
+def delete_proxy(db, name):
+    if name not in db["proxies"]:
+        raise ProxyError(f"no proxy '{name}'")
+    profiles = bound_profiles(db, name)
+    if profiles:
+        raise ProxyError(f"proxy '{name}' is bound to profiles: {', '.join(profiles)}")
+    del db["proxies"][name]
+    if db.get("active") == name:
+        db["active"] = None
+    sync_proxy(db)
+
+
+def rename_proxy_bindings(db, old, new):
+    for profile in bound_profiles(db, old):
+        db["bindings"][profile] = new
 
 
 def proxy_manager():
@@ -2680,18 +2890,22 @@ def proxy_manager():
             new["check"] = src["check"]
         return f["name"], new
 
-    def enable_selected(n):
+    def persist():
         nonlocal db
+        try:
+            sync_proxy(db)
+        except (ValueError, TypeError, OSError):
+            db = load_proxy_db()
+            raise
+
+    def enable_selected(n):
         db["active"] = n
-        db2 = install_shim(db)
-        if db2 is None:
-            db["active"] = None
+        if install_shim(db) is None:
+            db["active"] = load_proxy_db()["active"]
             return f"{RED}agy not found on PATH{RESET}"
-        db = db2
-        write_proxy_env(db)
-        save_proxy_db(db)
+        persist()
         kick_probes(force=True)
-        return f"{GREEN}✓{RESET} '{n}' ENABLED — every agy run uses it"
+        return f"{GREEN}✓{RESET} '{n}' enabled as the global fallback"
 
     def render():
         with lock:
@@ -2744,12 +2958,8 @@ def proxy_manager():
             if state["confirm"]:
                 if k in ("y", "Y"):
                     n = state["confirm"]
-                    db["proxies"].pop(n, None)
+                    delete_proxy(db, n)
                     state["checks"].pop(n, None)
-                    if db.get("active") == n:
-                        db["active"] = None
-                        write_proxy_env(db)
-                    save_proxy_db(db)
                     state["sel"] = min(state["sel"], max(0, len(names()) - 1))
                     state["msg"] = f"deleted '{n}'"
                 state["confirm"] = None
@@ -2765,9 +2975,8 @@ def proxy_manager():
                 n = ns[state["sel"]]
                 if db.get("active") == n:
                     db["active"] = None
-                    write_proxy_env(db)
-                    save_proxy_db(db)
-                    state["msg"] = f"'{n}' disabled — agy runs direct"
+                    persist()
+                    state["msg"] = f"'{n}' disabled as the global fallback"
                 else:
                     state["msg"] = enable_selected(n)
             elif k == "enter" and ns:  # Enter: confirm this proxy and leave
@@ -2792,12 +3001,11 @@ def proxy_manager():
                     new_name, new_cfg = res
                     if new_name != n:
                         db["proxies"].pop(n)
+                        rename_proxy_bindings(db, n, new_name)
                         if db.get("active") == n:
                             db["active"] = new_name
                     db["proxies"][new_name] = new_cfg
-                    if db.get("active") == new_name:
-                        write_proxy_env(db)
-                    save_proxy_db(db)
+                    persist()
                     state["checks"].pop(n, None)
                     kick_probes(force=True)
                     state["msg"] = f"saved '{new_name}'"
@@ -2815,25 +3023,30 @@ def proxy_manager():
                                      for k2, val in db["proxies"].items()}
                     if db.get("active") == n:
                         db["active"] = v
-                        write_proxy_env(db)
+                    rename_proxy_bindings(db, n, v)
                     if n in state["checks"]:
                         state["checks"][v] = state["checks"].pop(n)
-                    save_proxy_db(db)
+                    persist()
                     state["msg"] = f"renamed '{n}' → '{v}'"
             elif k == "d" and ns:
-                state["confirm"] = ns[state["sel"]]
+                n = ns[state["sel"]]
+                profiles = bound_profiles(db, n)
+                if profiles:
+                    state["msg"] = f"proxy '{n}' is bound to profiles: {', '.join(profiles)}"
+                else:
+                    state["confirm"] = n
             elif k == "r":
                 state["msg"] = ""
                 kick_probes(force=True)
             render()
     finally:
-        save_proxy_db(db)  # persist probe cache
         restore_termios(fd, old)
         try:
             sys.stdout.write(f"{ESC}[?25h{ESC}[?1049l")
             sys.stdout.flush()
         except OSError:
             pass
+    save_proxy_db(db)  # persist probe cache after a successful manager session
     if state.get("exit_msg"):
         print(state["exit_msg"])
 
@@ -2862,6 +3075,10 @@ Usage:
                           manage proxies that agy runs through — no argument:
                           interactive manager (enable/edit/delete, exit-region
                           and hosting/residential probe per proxy)
+  agy-switch proxy bind <profile> <proxy>
+  agy-switch proxy unbind <profile>
+  agy-switch proxy bindings
+  agy-switch proxy delete <proxy>
   agy-switch bridge [status|stop]
                           the local http:// bridge that stands in for a SOCKS
                           proxy (started automatically by agy)
@@ -2875,16 +3092,26 @@ def main():
         return cmd_bridge(sys.argv[2:])
     if os.path.isdir(OLD_STORE) and not os.path.exists(STORE):
         os.rename(OLD_STORE, STORE)
-    db = load_proxy_db()
-    if db.get("proxies") or db.get("shim_path"):
-        install_shim(db)  # repair the shim if `agy update` replaced it
-        write_proxy_env(db)
-    apply_proxy_to_self()
-
     args = sys.argv[1:]
     cmd = args[0] if args else "list"
+    if cmd in ("-h", "--help", "help"):
+        print(USAGE)
+        return
+    if cmd in ("-v", "--version", "version"):
+        print(f"agy-switch {VERSION}")
+        return
+    if cmd == "proxy-env":
+        with proxy_lock():
+            write_proxy_env()
+        return
 
-    if cmd != "proxy":
+    db = load_proxy_db()
+    if db.get("proxies") or db.get("shim_path"):
+        with proxy_lock():
+            install_shim(db)  # repair the shim if agy update replaced it
+    if cmd not in ("proxy", "use"):
+        original_proxy_env = {k: os.environ.get(k) for k in PROXY_VARS + ("NO_PROXY", "no_proxy")}
+        apply_proxy_to_self()
         state, cc = net_ok()
         if state == "blocked":
             print("agy-switch: cannot reach Google's API from this network — agy may fail\n"
@@ -2897,6 +3124,7 @@ def main():
     if cmd in ("list",):
         name = tui("switch")
         if name:
+            restore_proxy_env(original_proxy_env)
             switch_to(name)
             print(f"switched to '{name}' ({decode_email(live_token())})")
             warn_running_agy()
@@ -2909,7 +3137,7 @@ def main():
     elif cmd == "ls":
         cmd_ls()
     elif cmd == "login":
-        cmd_login()
+        cmd_login(original_proxy_env)
     elif cmd == "rename":
         if len(args) != 3:
             die("usage: agy-switch rename <old> <new>")
@@ -2921,10 +3149,6 @@ def main():
         cmd_logout(rest[0] if rest else None, "--revoke" in args[1:])
     elif cmd == "proxy":
         cmd_proxy(args[1:])
-    elif cmd in ("-h", "--help", "help"):
-        print(USAGE)
-    elif cmd in ("-v", "--version", "version"):
-        print(f"agy-switch {VERSION}")
     else:
         print(USAGE, file=sys.stderr)
         sys.exit(1)
@@ -2934,6 +3158,6 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, TypeError, OSError) as e:
-        die(f"agy-switch: {e}")
+        die(str(e))
     except KeyboardInterrupt:
         sys.exit(130)
