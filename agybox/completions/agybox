@@ -1,0 +1,21 @@
+# bash completion for agybox
+_agybox() {
+    local cur prev cmds slots
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    cmds="list run ask quota status teardown setup import login browser"
+
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
+        return
+    fi
+
+    case "${COMP_WORDS[1]}" in
+        run|quota|teardown|ask)
+            slots="$(agybox list 2>/dev/null | tr '\n' ' ')"
+            COMPREPLY=( $(compgen -W "$slots" -- "$cur") )
+            ;;
+    esac
+}
+complete -F _agybox agybox

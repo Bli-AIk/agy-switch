@@ -1,0 +1,48 @@
+#compdef agybox
+
+# agybox: sandboxed agy runner
+_agybox_slots() {
+    local -a slots
+    slots=(${(f)"$(agybox list 2>/dev/null)"})
+    _describe -t slots 'slot' slots
+}
+
+_agybox() {
+    local -a cmds
+    cmds=(
+        'list:列出槽位'
+        'run:在槽位里跑 agy'
+        'ask:非交互提问'
+        'quota:查看额度'
+        'status:槽位与网络状态'
+        'teardown:停止槽位'
+        'setup:创建槽位'
+        'import:导入凭据'
+        'login:在槽位内登录'
+        'browser:打印浏览器命令'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'agybox command' cmds
+        return
+    fi
+
+    case $words[2] in
+        run)
+            _agybox_slots
+            ;;
+        ask)
+            # first arg may be a slot; only complete a slot if one is expected
+            if (( CURRENT == 3 )); then
+                _agybox_slots
+            fi
+            ;;
+        quota|teardown)
+            _agybox_slots
+            ;;
+        *)
+            ;;
+    esac
+}
+
+_agybox "$@"
