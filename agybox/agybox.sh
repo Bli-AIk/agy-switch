@@ -704,9 +704,47 @@ cmd_run() {  # run <profile> [--shell] [agy args...]
     enter_slot "$i" "$mode" "$@"
 }
 
+slot_token_stale() {  # $1=slot — true when the access token is expired/absent
+    local f
+    f="$(slot_dir "$1")/home/.gemini/antigravity-cli/antigravity-oauth-token"
+    [[ -f $f ]] || return 0
+    python3 - "$f" <<'TOK'
+import datetime, json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    t = d.get("token", d)
+    exp = t.get("expiry")
+    if not exp:
+        sys.exit(0)
+    dt = datetime.datetime.fromisoformat(exp.replace("Z", "+00:00"))
+    now = datetime.datetime.now(dt.tzinfo)
+    sys.exit(0 if dt - now < datetime.timedelta(seconds=120) else 1)
+except Exception:
+    sys.exit(0)
+TOK
+}
+
+warm_slot() {  # $1=slot $2=name — refresh the token before a print-mode call
+    slot_token_stale "$1" || return 0
+    # agy does not retry a failed refresh in print mode: it drops into an
+    # interactive OAuth flow and dies after 60s. Refresh deliberately first.
+    local attempt
+    for attempt in 1 2; do
+        ( AGYBOX_WORKDIR="${AGYBOX_WORKDIR:-$PWD}" cmd_run "$2" --shell -c 'agy models >/dev/null 2>&1' \
+          ) >/dev/null 2>&1 || true
+        slot_token_stale "$1" || return 0
+        sleep 2
+    done
+    echo "agybox: credential refresh failed (network?) — retry, or log in again with 'agybox login $2'" >&2
+    return 1
+}
+
 cmd_ask() {  # ask <slot> <prompt> — non-interactive call inside the slot
     local slot=$1; shift
     [[ -n $slot && $# -gt 0 ]] || { echo "usage: agybox.sh ask <slot> <prompt>" >&2; return 2; }
+    local si
+    si=$(slot_is_setup "$slot") || si=""
+    [[ -n $si ]] && { warm_slot "$si" "$slot" || return 1; }
     cmd_run "$slot" -p "$*"
 }
 

@@ -78,6 +78,7 @@ sudo -n .../agybox.sh teardown all
 | `authentication required` | 报告人类，不要尝试导出凭据 |
 | `PERMISSION_DENIED` / `Verification required` | 把链接原样交给人类 |
 | `RESOURCE_EXHAUSTED` / `429` | 停止并报告，不要重试刷请求 |
+| `Waiting for authentication… paste the authorization code` 后超时 | token 刷新失败；已自动预热刷新，仍失败时用 `agybox login jp2` 重新登录 |
 | `TLS ... certificate` | 报告并附 `status` 输出 |
 | `Cannot open network namespace` | 重试一次（会自愈），仍失败再报告 |
 | `agybox: slot relay died` | 重试一次；仍失败把报错原文交回 |
