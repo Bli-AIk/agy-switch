@@ -710,6 +710,32 @@ cmd_ask() {  # ask <slot> <prompt> — non-interactive call inside the slot
     cmd_run "$slot" -p "$*"
 }
 
+cmd_list() {  # list — slot names, one per line (fzf-friendly)
+    local i n
+    for i in $(seq 0 $((MAX_SLOTS - 1))); do
+        [[ -d $(slot_dir "$i") ]] || continue
+        n=$(cat "$(slot_dir "$i")/name" 2>/dev/null || true)
+        [[ -n $n ]] && echo "$n"
+    done
+}
+
+pick_slot() {  # resolve a slot interactively when the caller omitted it
+    local names count
+    names=$(cmd_list)
+    [[ -n $names ]] || { echo "agybox: no slots configured" >&2; return 1; }
+    count=$(printf '%s\n' "$names" | wc -l)
+    if [[ $count -eq 1 ]]; then
+        printf '%s\n' "$names"
+        return 0
+    fi
+    if command -v fzf >/dev/null 2>&1 && [[ -e /dev/tty ]]; then
+        printf '%s\n' "$names" | fzf --prompt="agy> " --height=40% --reverse --select-1 2>/dev/tty
+        return 0
+    fi
+    echo "agybox: multiple slots — pass one of: $(printf '%s ' $names)" >&2
+    return 1
+}
+
 cmd_quota() {  # quota [slot] — official quota via agy's own /usage
     local name=${1:-jp2}
     slot_is_setup "$name" >/dev/null || { echo "agybox: no slot '$name'" >&2; return 1; }
@@ -773,13 +799,17 @@ cmd_status() {
 }
 
 case ${1:-} in
+    list)     cmd_list ;;
     setup)    shift; cmd_setup "$@" ;;
     login)    shift; cmd_login "$@" ;;
     import)   shift; cmd_import "$@" ;;
     browser)  shift; cmd_browser "$@" ;;
-    run)      shift; cmd_run "$@" ;;
-    ask)      shift; cmd_ask "$@" ;;
-    quota)    shift; cmd_quota "$@" ;;
+    run)      shift; [[ -z ${1:-} ]] && set -- "$(pick_slot)" "$@"; cmd_run "$@" ;;
+    ask)      shift
+              # one argument == prompt (slot auto-picked); two+ == slot prompt...
+              if [[ $# -eq 1 ]]; then set -- "$(pick_slot)" "$1"; fi
+              cmd_ask "$@" ;;
+    quota)    shift; [[ -z ${1:-} ]] && set -- "$(pick_slot)" "$@"; cmd_quota "$@" ;;
     status)   cmd_status ;;
     teardown) shift; cmd_teardown "${1:-all}" ;;
     *) sed -n '2,15p' "$0"; exit 2 ;;

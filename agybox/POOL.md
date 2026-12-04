@@ -2,13 +2,26 @@
 
 沙箱化的 agy 运行器。当前目录会原样挂载进沙箱，agy 看到的文件与你看到的一致。
 
+命令已预授权，**直接写 `agybox`，不用 sudo、不会弹密码**。
+
+## 槽位
+
+```bash
+agybox list            # 列出槽位（一行一个，可直接喂 fzf）
+agybox quota           # 只有一个槽位时自动选中
+agybox ask '提示词'     # 同上，单槽自动选中
+```
+
+多槽时会调起 fzf 选择；非交互环境下请显式给槽位（`agybox ask jp2 '...'`）。
+沙箱化的 agy 运行器。当前目录会原样挂载进沙箱，agy 看到的文件与你看到的一致。
+
 命令已预授权，**直接用 `sudo -n`，不需要密码、不会弹提示**。
 
 ## 非交互调用（自动化首选）
 
 ```bash
 cd /path/to/project
-sudo -n /home/aik/Projects/TempProjects/agy-switch/agybox/agybox.sh ask jp2 '<提示词>'
+agybox ask jp2 '<提示词>'
 ```
 
 等价于沙箱内 `agy -p '<提示词>'`；stdout / stderr / 退出码原样透传。
@@ -30,7 +43,7 @@ sudo -n .../agybox.sh run jp2 --shell  # 先进 shell
 ## 查看额度
 
 ```bash
-sudo -n /home/aik/Projects/TempProjects/agy-switch/agybox/agybox.sh quota jp2
+agybox quota jp2
 ```
 
 输出示例：
