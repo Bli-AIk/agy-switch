@@ -77,6 +77,26 @@ agybox export jp2 <session-id 或前缀> [输出目录]
 
 会话 ID 用 `agybox run jp2 --shell` 进去跑 `agy conversations list` 查。
 
+## 与主机共享（默认关闭）
+
+**默认隔离**：沙箱只挂当前工作目录和槽自己的 HOME，看不到主机其它路径，
+`agy mcp list` 为空，skills 也没同步。
+
+按需开启（选项写在子命令前）：
+
+```bash
+agybox --share-mcp    run jp2     # 共享 ~/.gemini/config、MCP 缓存、skills
+agybox --share-skills run jp2     # 只共享 skills
+agybox --mount-home   run jp2     # 整个 home 按原路径挂入（含上面全部）
+agybox --isolated     run jp2     # 显式关闭以上全部
+```
+
+等价环境变量：`AGYBOX_SHARE_MCP=1`、`AGYBOX_SHARE_SKILLS=1`、
+`AGYBOX_MOUNT_HOME=1`（=1 时隐含 share-mcp）。
+
+开启后 `agy mcp list`、MCP 服务器路径、项目绝对路径、`--dangerously-skip-permissions`
+的行为都与主机一致；槽仍然只有自己的凭据和出口。
+
 ## 状态与清理
 
 ```bash

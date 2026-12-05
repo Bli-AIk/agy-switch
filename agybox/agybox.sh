@@ -543,6 +543,22 @@ enter_slot() {  # $1=slot mode; rest -> agy args
     local host_home
     host_home=$(getent passwd "$runuid" 2>/dev/null | cut -d: -f6)
     [[ -n $host_home && -d $host_home ]] || host_home="$HOME"
+    # Host sharing is OPT-IN (default: no host paths inside the sandbox).
+    #   AGYBOX_MOUNT_HOME=1  bind the home at its real path (implies MCP share)
+    #   AGYBOX_SHARE_MCP=1   share ~/.gemini/config + the MCP cache
+    #   AGYBOX_SHARE_SKILLS=1 share skills/ only
+    local -a hostargs=()
+    if [[ ${AGYBOX_SHARE_MCP:-0} == 1 || ${AGYBOX_MOUNT_HOME:-0} == 1 ]]; then
+        hostargs+=(--bind-try "$host_home/.gemini/config" /home/agy/.gemini/config
+                   --bind-try "$host_home/.gemini/antigravity-cli/mcp" /home/agy/.gemini/antigravity-cli/mcp
+                   --bind-try "$host_home/.gemini/antigravity-cli/plugin_data" /home/agy/.gemini/antigravity-cli/plugin_data)
+    fi
+    if [[ ${AGYBOX_SHARE_SKILLS:-0} == 1 || ${AGYBOX_SHARE_MCP:-0} == 1 || ${AGYBOX_MOUNT_HOME:-0} == 1 ]]; then
+        hostargs+=(--bind-try "$host_home/.gemini/antigravity-cli/skills" /home/agy/.gemini/antigravity-cli/skills)
+    fi
+    if [[ ${AGYBOX_MOUNT_HOME:-0} == 1 ]]; then
+        hostargs+=(--bind-try "$host_home" "$host_home")
+    fi
     local cores
     cores=$(grep -c '^processor' "$etc/cpuinfo")
     # bwrap runs as root so it can bind a source under the user's 0700 home;
@@ -570,11 +586,7 @@ enter_slot() {  # $1=slot mode; rest -> agy args
         --ro-bind "$etc/cpuinfo" /proc/cpuinfo \
         --perms 0755 --dir /home \
         --bind "$d/home" /home/agy \
-        --bind-try "$host_home" "$host_home" \
-        --bind-try "$host_home/.gemini/config" /home/agy/.gemini/config \
-        --bind-try "$host_home/.gemini/antigravity-cli/mcp" /home/agy/.gemini/antigravity-cli/mcp \
-        --bind-try "$host_home/.gemini/antigravity-cli/plugin_data" /home/agy/.gemini/antigravity-cli/plugin_data \
-        --bind-try "$host_home/.gemini/antigravity-cli/skills" /home/agy/.gemini/antigravity-cli/skills \
+        "${hostargs[@]}" \
         --unshare-pid --unshare-ipc --unshare-uts --die-with-parent \
         --clearenv \
         --hostname "$hn" \
@@ -904,6 +916,20 @@ cmd_status() {
     done
     echo "ip rules:"; ip -4 rule show | grep "pref 5[0-9] " || echo "  (none)"
 }
+
+# leading options: agybox --mount-home --share-mcp <command> ...
+while [[ ${1:-} == --* ]]; do
+    case $1 in
+        --mount-home)   AGYBOX_MOUNT_HOME=1; export AGYBOX_MOUNT_HOME ;;
+        --share-mcp)    AGYBOX_SHARE_MCP=1; export AGYBOX_SHARE_MCP ;;
+        --share-skills) AGYBOX_SHARE_SKILLS=1; export AGYBOX_SHARE_SKILLS ;;
+        --share-all)    AGYBOX_MOUNT_HOME=1; export AGYBOX_MOUNT_HOME ;;
+        --isolated)     AGYBOX_MOUNT_HOME=0; AGYBOX_SHARE_MCP=0; AGYBOX_SHARE_SKILLS=0
+                        export AGYBOX_MOUNT_HOME AGYBOX_SHARE_MCP AGYBOX_SHARE_SKILLS ;;
+        *) echo "agybox: unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+done
 
 case ${1:-} in
     list)     cmd_list ;;
