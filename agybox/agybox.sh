@@ -537,6 +537,12 @@ enter_slot() {  # $1=slot mode; rest -> agy args
     fi
     # keep sched affinity consistent with the fake cpuinfo: nproc reads the
     # affinity mask, /proc/cpuinfo is ours — a mismatch is a signal by itself.
+    # host parity: expose the caller's home at its real path so MCP servers,
+    # tool binaries and project paths behave exactly as on the host. The
+    # sandbox already runs as that same uid, so permissions are identical.
+    local host_home
+    host_home=$(getent passwd "$runuid" 2>/dev/null | cut -d: -f6)
+    [[ -n $host_home && -d $host_home ]] || host_home="$HOME"
     local cores
     cores=$(grep -c '^processor' "$etc/cpuinfo")
     # bwrap runs as root so it can bind a source under the user's 0700 home;
@@ -564,6 +570,11 @@ enter_slot() {  # $1=slot mode; rest -> agy args
         --ro-bind "$etc/cpuinfo" /proc/cpuinfo \
         --perms 0755 --dir /home \
         --bind "$d/home" /home/agy \
+        --bind-try "$host_home" "$host_home" \
+        --bind-try "$host_home/.gemini/config" /home/agy/.gemini/config \
+        --bind-try "$host_home/.gemini/antigravity-cli/mcp" /home/agy/.gemini/antigravity-cli/mcp \
+        --bind-try "$host_home/.gemini/antigravity-cli/plugin_data" /home/agy/.gemini/antigravity-cli/plugin_data \
+        --bind-try "$host_home/.gemini/antigravity-cli/skills" /home/agy/.gemini/antigravity-cli/skills \
         --unshare-pid --unshare-ipc --unshare-uts --die-with-parent \
         --clearenv \
         --hostname "$hn" \
@@ -774,6 +785,64 @@ pick_slot() {  # resolve a slot interactively when the caller omitted it
     return 1
 }
 
+cmd_export() {  # export <slot> <session-id|prefix> [outdir]
+    local name=$1 sess=${2:-} out=${3:-}
+    [[ -n $sess ]] || { echo "usage: agybox.sh export <slot> <session-id|prefix> [outdir]" >&2; return 2; }
+    local i
+    i=$(slot_is_setup "$name") || { echo "agybox: no slot '$name'" >&2; return 1; }
+    local base; base="$(slot_dir "$i")/home/.gemini/antigravity-cli"
+    local hit
+    hit=$(ls -d "$base"/brain/"$sess"* 2>/dev/null | head -1)
+    [[ -n $hit ]] || hit=$(ls "$base"/conversations/"$sess"*.db 2>/dev/null | head -1 | sed 's|\.db$||')
+    [[ -n $hit ]] || { echo "agybox: no session matching '$sess' in slot $i" >&2; return 1; }
+    local id; id=$(basename "$hit"); id=${id%.db}
+    out=${out:-./agybox-export-$id}
+    mkdir -p "$out"
+    local logdir="$base/brain/$id/.system_generated/logs"
+    [[ -f $logdir/transcript.jsonl ]] && cp "$logdir/transcript.jsonl" "$out/transcript.jsonl"
+    [[ -f $logdir/transcript_full.jsonl ]] && cp "$logdir/transcript_full.jsonl" "$out/transcript_full.jsonl"
+    [[ -f $base/conversations/$id.db ]] && cp "$base/conversations/$id.db" "$out/conversation.db"
+    python3 - "$out/transcript.jsonl" "$out/transcript.md" "$id" <<'EXP'
+import json, os, sys
+src, dst, sid = sys.argv[1], sys.argv[2], sys.argv[3]
+if not os.path.exists(src):
+    sys.exit("no transcript.jsonl in this session")
+out = ["# conversation %s" % sid, ""]
+for line in open(src, encoding="utf-8", errors="replace"):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        d = json.loads(line)
+    except ValueError:
+        continue
+    t = d.get("type")
+    when = (d.get("created_at") or "")[:19].replace("T", " ")
+    content = (d.get("content") or "").strip()
+    if t == "USER_INPUT":
+        out += ["", "## User · %s" % when, "", content]
+    elif t == "PLANNER_RESPONSE":
+        usage = ""
+        if d.get("output_tokens"):
+            usage = " _(%s in / %s out)_" % (d.get("input_tokens", 0), d.get("output_tokens"))
+        out += ["", "## Assistant · %s%s" % (when, usage), "", content]
+    else:
+        tools = d.get("tool_calls") or []
+        names = [c.get("name") for c in tools if isinstance(c, dict) and c.get("name")]
+        label = "step"
+        if names:
+            label = "tool: " + ", ".join(names)
+        body = content[:400].replace("\n", " ")
+        out += ["", "<sub>%s · %s%s</sub>" % (when, label,
+                (" — " + body) if body else "")]
+open(dst, "w", encoding="utf-8").write("\n".join(out) + "\n")
+print("wrote", dst)
+EXP
+    chown -R "${SUDO_UID:-$(id -u)}:${SUDO_GID:-$(id -g)}" "$out" 2>/dev/null || true
+    echo "agybox: exported session $id -> $out"
+    ls -1 "$out"
+}
+
 cmd_quota() {  # quota [slot] — official quota via agy's own /usage
     local name=${1:-jp2}
     slot_is_setup "$name" >/dev/null || { echo "agybox: no slot '$name'" >&2; return 1; }
@@ -848,6 +917,7 @@ case ${1:-} in
               if [[ $# -eq 1 ]]; then set -- "$(pick_slot)" "$1"; fi
               cmd_ask "$@" ;;
     quota)    shift; [[ -z ${1:-} ]] && set -- "$(pick_slot)" "$@"; cmd_quota "$@" ;;
+    export)   shift; cmd_export "$@" ;;
     status)   cmd_status ;;
     teardown) shift; cmd_teardown "${1:-all}" ;;
     *) sed -n '2,15p' "$0"; exit 2 ;;

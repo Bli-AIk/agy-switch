@@ -63,6 +63,20 @@ Claude and GPT models  Five Hour Limit Remaining   100%   reset -
 - token 过期会自动刷新（先跑一次 `agy models`），不需要手动处理；
 - 额度耗尽时调用会返回 `RESOURCE_EXHAUSTED` / `429`，报错里带 `Resets in ...`，以那个为准。
 
+## 导出会话
+
+```bash
+agybox export jp2 <session-id 或前缀> [输出目录]
+```
+
+默认输出到 `./agybox-export-<id>/`，包含：
+
+- `transcript.md` — 人类可读的对话记录（用户/助手/工具步骤，带时间）
+- `transcript.jsonl` / `transcript_full.jsonl` — 原始结构化记录
+- `conversation.db` — agy 自己的会话库（含工具调用明细）
+
+会话 ID 用 `agybox run jp2 --shell` 进去跑 `agy conversations list` 查。
+
 ## 状态与清理
 
 ```bash
